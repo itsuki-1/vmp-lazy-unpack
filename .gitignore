@@ -4,11 +4,12 @@ __pycache__/
 *.so
 *.egg-info/
 .venv/
-build/
 dist/
+tests/
+build/
+/artifacts/
 scratch/
 output/
-tests/
 *.bin
 *.exe
 *.sys
@@ -21,3 +22,4 @@ tests/
 *.til
 !/catalog/
 !/catalog/**
+/.idea
