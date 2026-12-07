@@ -14,8 +14,12 @@ except ImportError:
 class TraceHooks:
     def __init__(self, tracer, peb_base, page_size, native=True):
         self.tracer = tracer
+        self.tracer.trace_hooks = self
         self.uc = tracer.uc
+        self.uc._hook_exception = None
         self.handles = []
+        self.extra_write_contexts = []
+        self.restored_write_handle = None
         self.context = None
         self.closed = False
         self.backend = 'native' if native and _hook_filter is not None else 'python'
@@ -33,7 +37,7 @@ class TraceHooks:
                                                 None, 1, 0, ux.UC_X86_INS_SYSCALL))
             if tracer.arch.bits == 32:
                 self.handles.append(self.uc.hook_add(UC_HOOK_INSN, tracer.on_sysenter_instruction,
-                                                    None, 1, 0, ux.UC_X86_INS_SYSENTER))
+                                                None, 1, 0, ux.UC_X86_INS_SYSENTER))
             self.handles.append(self.uc.hook_add(UC_HOOK_INSN, tracer.on_cpuid_instruction,
                                                 None, 1, 0, ux.UC_X86_INS_CPUID))
             self.handles.append(self.uc.hook_add(UC_HOOK_MEM_INVALID, tracer.on_invalid_memory))
@@ -72,9 +76,23 @@ class TraceHooks:
         self.add_native(UC_HOOK_MEM_WRITE, write_address, context_address,
                         tracer.image_start, tracer.image_end - 1)
 
+    def install_restored_writer(self, base, end, ranges):
+        tracer = self.tracer
+        context, context_address, _, write_address = _hook_filter.create(
+            base, end, ranges, (), tracer.synthetic_import_targets,
+            self.uc, *self.callbacks, ctypes.cast(binding.uclib.uc_emu_stop, ctypes.c_void_p).value, 0)
+        self.extra_write_contexts.append(context)
+        self.restored_write_handle = self.add_native(
+            UC_HOOK_MEM_WRITE, write_address, context_address, base, end - 1)
+
+    def watch_restored_image(self, base, end, ranges):
+        if self.backend == 'native':
+            self.install_restored_writer(base, end, ranges)
+        else:
+            self.restored_write_handle = self.uc.hook_add(
+                UC_HOOK_MEM_WRITE, self.tracer.on_image_write, begin=base, end=end - 1)
+
     def add_native(self, kind, callback, context, begin, end):
-
-
         handle = binding.uc_hook_h()
         status = binding.uclib.uc_hook_add(self.uc._uch, ctypes.byref(handle), kind,
                                            ctypes.c_void_p(callback), ctypes.c_void_p(context),
@@ -83,6 +101,7 @@ class TraceHooks:
             raise UcError(status)
         self.uc._callbacks[handle.value] = self
         self.handles.append(handle.value)
+        return handle.value
 
     def block_count(self):
         return _hook_filter.block_count(self.context)
@@ -98,6 +117,9 @@ class TraceHooks:
         for handle in self.handles:
             self.uc.hook_del(handle)
         self.handles.clear()
+        self.extra_write_contexts.clear()
+        self.restored_write_handle = None
+        self.tracer.trace_hooks = None
         self.tracer.block_counter = None
         self.context = None
         self.closed = True

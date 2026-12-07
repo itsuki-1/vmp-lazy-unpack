@@ -2,7 +2,7 @@ import struct
 
 import pefile
 
-from .binary import read_u16, read_u32, write_u32
+from .binary import read_u16, read_u32, write_u32, write_u64
 from .pe import align_up, parse_pe
 
 MAX_HEADERS = 1024 * 1024
@@ -40,8 +40,6 @@ def dump_pe(read_memory, image_base):
     header = pe.OPTIONAL_HEADER
     if header.Magic != expected[1] or len(header.DATA_DIRECTORY) != 16:
         raise ValueError("expected 16 data directories")
-    if header.ImageBase != image_base:
-        raise ValueError("rebased image not supported")
     if not table_end <= header.SizeOfHeaders <= min(MAX_HEADERS, header.SizeOfImage):
         raise ValueError("invalid header size")
     if header.SizeOfImage <= 0:
@@ -99,6 +97,10 @@ def dump_pe(read_memory, image_base):
     for index in (4, 6, 11, 12):
         struct.pack_into("<II", output, header.DATA_DIRECTORY[index].get_file_offset(), 0, 0)
     struct.pack_into("<II", output, pe.FILE_HEADER.get_field_absolute_offset("PointerToSymbolTable"), 0, 0)
+    if machine == 0x8664:
+        write_u64(output, header.get_field_absolute_offset("ImageBase"), image_base)
+    else:
+        write_u32(output, header.get_field_absolute_offset("ImageBase"), image_base)
     set_field("CheckSum", 0)
     parse_pe(bytes(output))
     return bytes(output)

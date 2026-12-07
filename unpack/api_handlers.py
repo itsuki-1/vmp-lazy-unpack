@@ -1,7 +1,7 @@
 import struct
 from importlib import import_module
 
-from unicorn import UC_PROT_WRITE, UcError
+from unicorn import UC_PROT_ALL, UC_PROT_WRITE, UcError
 import unicorn.x86_const as ux
 
 from .arch import MODE64, encode_ptr, read_ptr
@@ -9,6 +9,7 @@ from .binary import encode_u32, encode_u64, read_u16, read_u32, read_u64, write_
 
 
 PAGE_SIZE = 0x1000
+ALLOCATION_GRANULARITY = 0x10000
 HOST_IMAGE_BASE = 0x00007FF900000000
 EMU_HEAP_BASE = 0x0000020000000000
 EMU_HEAP_SIZE = 0x1000000
@@ -71,7 +72,11 @@ class ApiHandlers:
         kind = 0x20000
         if EMU_HEAP_BASE <= page < EMU_HEAP_BASE + EMU_HEAP_SIZE:
             allocation, protection = EMU_HEAP_BASE, 4
-        elif self.in_module(page):
+        elif (self.restored_image_start is not None and
+              self.restored_image_start <= page < self.restored_image_start +
+              self.restored_image_pe.OPTIONAL_HEADER.SizeOfImage):
+            allocation, kind = self.restored_image_start, 0x1000000
+        elif self.image_start <= page < self.image_end:
             allocation, kind = self.image_start, 0x1000000
         elif start in self.module_bases.values() or start == HOST_IMAGE_BASE:
             kind = 0x1000000
@@ -251,19 +256,24 @@ class ApiHandlers:
             result = 0 if symbol == "rtlgetversion" else 1
         return result, {}
 
-    def _module_handle_a(self, symbol, rcx, rdx, r8, r9):
-        details = {}
-        requested = normalize_module_name(self.read_ascii(rcx))
+    def _module_handle(self, symbol, address, read_name):
+        if not address and symbol.startswith("getmodulehandle"):
+            # GetModuleHandle(NULL) returns PEB.ImageBaseAddress, the process image.
+            return self.read_ptr_mem(self.arch.peb_base + 2 * self.arch.ptr), {"requested_module": None}
+        requested = normalize_module_name(read_name(address))
         result = self.module_bases.get(requested, 0)
-        details["requested_module"] = requested
-        return result, details
+        if not result and symbol.startswith("loadlibrary"):
+            try:
+                result = self.load_module(requested)
+            except ValueError:
+                result = 0
+        return result, {"requested_module": requested}
+
+    def _module_handle_a(self, symbol, rcx, rdx, r8, r9):
+        return self._module_handle(symbol, rcx, self.read_ascii)
 
     def _module_handle_w(self, symbol, rcx, rdx, r8, r9):
-        details = {}
-        requested = normalize_module_name(self.read_utf16(rcx))
-        result = self.module_bases.get(requested, 0)
-        details["requested_module"] = requested
-        return result, details
+        return self._module_handle(symbol, rcx, self.read_utf16)
 
     def _get_module_filename_w(self, symbol, rcx, rdx, r8, r9):
         details = {}
@@ -341,11 +351,44 @@ class ApiHandlers:
     def _return_success(self, symbol, rcx, rdx, r8, r9):
         return 1, {}
 
+    def free_region(self, size):
+        cursor = 1 << 32 if self.arch.bits == 64 else ALLOCATION_GRANULARITY
+        for start, end, _ in sorted(self.uc.mem_regions()):
+            base = -(-cursor // ALLOCATION_GRANULARITY) * ALLOCATION_GRANULARITY
+            if base + size <= start:
+                return base
+            cursor = max(cursor, end + 1)
+        base = -(-cursor // ALLOCATION_GRANULARITY) * ALLOCATION_GRANULARITY
+        return base if base + size <= self.arch.user_top else None
+
     def _virtual_alloc(self, symbol, rcx, rdx, r8, r9):
-        details = {}
-        result = self.heap_allocate(rdx)
-        details["allocation_size"] = rdx
-        return result, details
+        # Regions are mapped RWX like the synthetic heap; VirtualProtect does not track protections.
+        details = dict(requested_base=rcx, allocation_size=rdx, allocation_type=r8 & 0xFFFFFFFF)
+        if not rdx:
+            self.last_error = 87
+            return 0, details
+        for base, size in self.virtual_allocations.items():
+            if base <= rcx < base + size:
+                if rcx + rdx > base + size:
+                    self.last_error = 487
+                    return 0, details
+                return rcx & -PAGE_SIZE, details
+        if rcx:
+            base = rcx & -ALLOCATION_GRANULARITY
+            size = -(-(rcx + rdx) // PAGE_SIZE) * PAGE_SIZE - base
+            if any(base <= end and start < base + size for start, end, _ in self.uc.mem_regions()):
+                self.last_error = 487
+                return 0, details
+        else:
+            size = -(-rdx // PAGE_SIZE) * PAGE_SIZE
+            base = self.free_region(size)
+            if base is None:
+                self.last_error = 8
+                return 0, details
+        self.uc.mem_map(base, size, UC_PROT_ALL)
+        self.virtual_allocations[base] = size
+        details["base_address"] = base
+        return base, details
 
     def _virtual_protect(self, symbol, rcx, rdx, r8, r9):
         self.write_u32_if_mapped(r9, 0x40)

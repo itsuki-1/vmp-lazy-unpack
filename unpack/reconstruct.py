@@ -155,7 +155,9 @@ def reconstruct_imports(data, report, restored_ranges, *, scan_wrappers=True, ap
             slot = number(record["slot_rva"])
             if category == "recovered_iat" and not restored(slot):
                 continue
-            if category == "recovered_iat" and number(record["emu_address"]) not in bootstrap_targets.get(identity(record), set()):
+            key = identity(record)
+            if (category == "recovered_iat" and key in bootstrap_targets and
+                    number(record["emu_address"]) not in bootstrap_targets[key]):
                 raise BuildError("bootstrap import mismatch")
             offset = file_offset(pe, slot, arch.ptr)
             if read_ptr(arch, data, offset) != number(record["emu_address"]):

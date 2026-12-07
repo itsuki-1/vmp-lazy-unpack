@@ -246,6 +246,24 @@ def build_emu_module_blob(module_name, symbols, module_base, arch=MODE64):
     return bytes(blob), {symbol: stub_indexes[index] for symbol, index in assignments.items()}, stubs_rva
 
 
+def map_emu_module(uc, module_name, symbols, module_base, arch=MODE64):
+    blob, assignments, stubs_rva = build_emu_module_blob(module_name, symbols, module_base, arch)
+    uc.mem_map(module_base, arch.emu_module_size, UC_PROT_ALL)
+    uc.mem_write(module_base, blob)
+    target_labels = {}
+    export_lookup = {}
+    for symbol, function_index in assignments.items():
+        target = module_base + stubs_rva + function_index * 0x10
+        label = f"{module_name}!{symbol}"
+        if target not in target_labels or not symbol.startswith("ordinal_"):
+            target_labels[target] = label
+        export_lookup[(module_base, symbol.lower())] = target
+        if symbol.lower().startswith("ordinal_"):
+            ordinal = int(symbol.split("_", 1)[1], 0)
+            export_lookup[(module_base, ordinal)] = target
+    return target_labels, export_lookup
+
+
 def map_emu_windows_modules(uc, import_slots, arch=MODE64):
     catalog = {}
     for label in import_slots.values():
@@ -266,31 +284,17 @@ def map_emu_windows_modules(uc, import_slots, arch=MODE64):
 
     module_bases = {}
     target_labels = {}
-    symbol_targets = {}
     export_lookup = {}
     for module_index, module_name in enumerate(sorted(catalog)):
         module_base = arch.emu_module_base + module_index * arch.emu_module_stride
-        blob, assignments, stubs_rva = build_emu_module_blob(
-            module_name, catalog[module_name], module_base, arch
-        )
-        uc.mem_map(module_base, arch.emu_module_size, UC_PROT_ALL)
-        uc.mem_write(module_base, blob)
+        labels, exports = map_emu_module(uc, module_name, catalog[module_name], module_base, arch)
         module_bases[module_name] = module_base
-        for symbol, function_index in assignments.items():
-            target = module_base + stubs_rva + function_index * 0x10
-            label = f"{module_name}!{symbol}"
-            if target not in target_labels or not symbol.startswith("ordinal_"):
-                target_labels[target] = label
-            symbol_targets[(module_name, symbol.lower())] = target
-            if symbol.lower().startswith("ordinal_"):
-                ordinal = int(symbol.split("_", 1)[1], 0)
-                export_lookup[(module_base, ordinal)] = target
-            else:
-                export_lookup[(module_base, symbol.lower())] = target
+        target_labels.update(labels)
+        export_lookup.update(exports)
 
     for slot, label in import_slots.items():
         module_name, symbol = split_import_label(label)
-        target = symbol_targets[(module_name, symbol.lower())]
+        target = export_lookup[(module_bases[module_name], symbol.lower())]
         uc.mem_write(slot, encode_ptr(arch, target))
     return module_bases, target_labels, export_lookup
 
@@ -353,13 +357,35 @@ def summarize_mapped_sections(uc, pe):
 def build_resolved_import_report(
         uc, tracer, module_bases, import_slots, image_base):
     arch = getattr(tracer, 'arch', MODE64)
+    input_image_base = image_base
+    external_pe = getattr(tracer, 'restored_image_pe', None)
+    if external_pe is not None:
+        image_base = tracer.restored_image_start
+        image_end = image_base + external_pe.OPTIONAL_HEADER.SizeOfImage
+        sections = sorted(external_pe.sections, key=lambda section: section.VirtualAddress)
+        scan_ranges = []
+        for index, section in enumerate(sections):
+            start = image_base + section.VirtualAddress
+            end = image_base + (sections[index + 1].VirtualAddress if index + 1 < len(sections)
+                                else external_pe.OPTIONAL_HEADER.SizeOfImage)
+            name = section.Name.rstrip(b'\0').decode('ascii', errors='replace')
+            scan_ranges.append((start, end, name))
+    else:
+        image_end = tracer.image_end
+        scan_ranges = tracer.image_section_ranges
+
+    def section_name(address):
+        return next((name for start, end, name in scan_ranges if start <= address < end), None)
+
     target_to_label = dict(tracer.synthetic_import_targets)
     restored_imports = []
     for slot, record in sorted(tracer.resolved_import_writes.items()):
+        if not image_base <= slot < image_end:
+            continue
         module, symbol = split_import_label(tracer.synthetic_import_targets[record.target])
         restored_imports.append({
             "slot_va": slot, "slot_rva": slot - image_base,
-            "section": tracer.section_for_address(slot), "module": module, "symbol": symbol,
+            "section": section_name(slot), "module": module, "symbol": symbol,
             "emu_address": record.target, "write_count": record.write_count,
             "last_writer_va": record.writer, "last_block_count": record.block_count,
         })
@@ -375,7 +401,7 @@ def build_resolved_import_report(
         target = tracer.export_lookup[(module_base, requested)]
         bootstrap_imports.append({
             "slot_va": slot,
-            "slot_rva": slot - image_base,
+            "slot_rva": slot - input_image_base,
             "module": module_name,
             "symbol": symbol,
             "emu_address": target,
@@ -387,7 +413,7 @@ def build_resolved_import_report(
     final_image_matches = []
     bootstrap_slots = set(import_slots)
     restored_slots = set(tracer.resolved_import_writes)
-    for start, end, section_name in tracer.image_section_ranges:
+    for start, end, section_name in scan_ranges:
         data = bytes(uc.mem_read(start, end - start))
         for offset in range(0, len(data) - arch.ptr + 1, arch.ptr):
             target = read_ptr(arch, data, offset)
@@ -416,6 +442,12 @@ def build_resolved_import_report(
         record for record in final_image_matches
         if record["source"] == "final_scan_only"
     ]
+    if external_pe is not None:
+        for record in recovered_iat:
+            record["source"] = "allocated_image_scan"
+        restored_imports.extend(recovered_iat)
+        restored_imports.sort(key=lambda record: record["slot_rva"])
+        recovered_iat = []
     if arch.bits == 32:
         classify_scanned_imports = import_module('.32bit.bootstrap_imports_32', __package__).classify_scanned_imports
         recovered_iat, additional_imports = classify_scanned_imports(
@@ -441,10 +473,10 @@ def build_resolved_import_report(
     if getattr(tracer, "encoded_string_keys", ()):
         xor_imports = XorImportDecoder(image_base, module_bases, require_catalog(), tracer.encoded_string_keys,
                                       slot_size=arch.ptr)
-        encoded = xor_imports.recover(bytes(uc.mem_read(image_base, tracer.image_end - image_base)))
-    arx_imports = getattr(tracer, 'arx_imports', None)
+        encoded = xor_imports.recover(bytes(uc.mem_read(image_base, image_end - image_base)))
+    arx_imports = getattr(tracer, 'arx_imports', None) if external_pe is None else None
     if not encoded['imports'] and arx_imports is not None and arx_imports.observations:
-        encoded = arx_imports.recover(bytes(uc.mem_read(image_base, tracer.image_end - image_base)))
+        encoded = arx_imports.recover(bytes(uc.mem_read(image_base, image_end - image_base)))
     return {
         "image_base": image_base,
         "encoded_import_tables": encoded["tables"],
@@ -638,6 +670,14 @@ class Tracer(ApiHandlers):
         self.heap_cursor = self.arch.emu_heap_base + 0x1000
         self.heap_allocations = {}
         self.local_allocations = set()
+        self.virtual_allocations = {}
+        self.restored_image_start = None
+        self.restored_image_pe = None
+        self.restored_destination_ranges = []
+        self.restored_required_pages = set()
+        self.restored_active_range = None
+        self.restoration_finished = False
+        self.trace_hooks = None
         self.files = FileModel(uc, {"sample.exe": bytes(pe.__data__)}, next_view=self.arch.file_view_base)
         self.blocks = 0
         self.block_counter = None
@@ -706,11 +746,34 @@ class Tracer(ApiHandlers):
     def catalog(self):
         return require_catalog()
 
+    def load_module(self, module_name):
+        existing = self.module_bases.get(module_name)
+        if existing is not None:
+            return existing
+        symbols = set()
+        for record in require_catalog().exports(module_name):
+            symbols.add(f"ordinal_{record['ordinal']}")
+            if record["name"]:
+                symbols.add(record["name"])
+        module_base = self.arch.emu_module_base + len(self.module_bases) * self.arch.emu_module_stride
+        labels, exports = map_emu_module(self.uc, module_name, symbols, module_base, self.arch)
+        self.module_bases[module_name] = module_base
+        self.synthetic_import_targets.update(labels)
+        self.export_lookup.update(exports)
+        self.module_paths[module_base] = f"C:\\Windows\\System32\\{module_name}"
+        if self.diagnostics:
+            self.diagnostics.watch_mapping(self.uc, module_base, self.arch.emu_module_size, module_name)
+        return module_base
+
     def make_single_step(self, pe):
         return SingleStep(self, pe)
 
     def in_module(self, address):
-        return self.image_start <= address < self.image_end
+        if self.image_start <= address < self.image_end:
+            return True
+        return (self.restored_image_start is not None and
+                self.restored_image_start <= address < self.restored_image_start +
+                self.restored_image_pe.OPTIONAL_HEADER.SizeOfImage)
 
     def sync_counts(self):
         if self.block_counter is not None:
@@ -858,6 +921,15 @@ class Tracer(ApiHandlers):
                 return
 
 
+        if (label is not None and self.restoration_finished and
+                self.import_symbol(label) not in self._handlers):
+            if self.import_log is not None:
+                self.import_log.finish('stopped')
+            self.stop("emulation_reached_unpacked_entry", address,
+                      section="allocated_image_complete", allocation=self.restored_image_start,
+                      exit_import=label, block_count=self.blocks)
+            return
+
         if label is not None:
             arguments = self.diagnostics.api_enter(uc, label, self.blocks) if self.diagnostics else None
             try:
@@ -903,6 +975,8 @@ class Tracer(ApiHandlers):
             return
 
         if not self.in_module(address):
+            if self.check_allocated_image_entry(address):
+                return
             self.stop("module_exit", address, target=address)
             return
 
@@ -1003,12 +1077,41 @@ class Tracer(ApiHandlers):
         )
 
 
+    def restoration_complete(self):
+        if not self.restored_required_pages:
+            return False
+        for start, end, _ in self.restored_destination_ranges:
+            seen_write = False
+            pending_tail = False
+            for page in range(start // PAGE_SIZE, (end - 1) // PAGE_SIZE + 1):
+                if page in self.written_destination_pages:
+                    if pending_tail:
+                        return False
+                    seen_write = True
+                else:
+                    pending_tail = True
+            if not seen_write or pending_tail and self.restored_active_range == start:
+                return False
+        return True
+
     def on_image_write(self, uc, access, address, size, value, user_data):
         self.sync_counts()
         for start, end, _ in self.packed_destination_ranges:
             left, right = max(start, address), min(end, address + size)
             if left < right:
                 self.written_destination_pages.update(range(left // PAGE_SIZE, (right - 1) // PAGE_SIZE + 1))
+        for start, end, _ in self.restored_destination_ranges:
+            left, right = max(start, address), min(end, address + size)
+            if left < right:
+                self.restored_active_range = start
+                self.written_destination_pages.update(range(left // PAGE_SIZE, (right - 1) // PAGE_SIZE + 1))
+        if not self.restoration_finished and self.restoration_complete():
+            self.restoration_finished = True
+            self.add_event("restored_image_complete", uc.reg_read(self.arch.ip),
+                           allocation=self.restored_image_start, block_count=self.blocks,
+                           written_page_count=len(self.written_destination_pages))
+            if self.progress:
+                self.progress("restoration complete; waiting for restored API call")
         if size != self.arch.ptr:
             return
         target = value & self.arch.mask
@@ -1020,6 +1123,61 @@ class Tracer(ApiHandlers):
             target, uc.reg_read(self.arch.ip), self.blocks,
             previous.write_count + 1 if previous else 1)
         self.resolved_write_count += 1
+
+    def check_allocated_image_entry(self, address):
+        allocations = self.virtual_allocations.items()
+        if self.arch.bits == 32:
+            allocations = ((base, item['size']) for base, item in self.virtual_memory.allocations.items())
+        for base, size in allocations:
+            if not base <= address < base + size:
+                continue
+            try:
+                data = bytes(self.uc.mem_read(base, min(size, PAGE_SIZE)))
+                pe = pefile.PE(data=data, fast_load=True)
+                header = pe.OPTIONAL_HEADER
+                if header.SizeOfHeaders > len(data):
+                    if header.SizeOfHeaders > size:
+                        return False
+                    data = bytes(self.uc.mem_read(base, header.SizeOfHeaders))
+                    pe = pefile.PE(data=data, fast_load=True)
+                    header = pe.OPTIONAL_HEADER
+                if (pe.FILE_HEADER.Machine != self.arch.machine or header.Magic != self.arch.magic
+                        or header.SizeOfHeaders > size or header.SizeOfImage > size
+                        or base + header.AddressOfEntryPoint != address):
+                    return False
+            except (UcError, pefile.PEFormatError, ValueError, AttributeError):
+                return False
+            self.restored_image_start = base
+            self.restored_image_pe = pe
+            incomplete = False
+            for section in pe.sections:
+                if not section.Misc_VirtualSize:
+                    continue
+                start = base + section.VirtualAddress
+                end = start + section.Misc_VirtualSize
+                data = bytes(self.uc.mem_read(start, max(section.Misc_VirtualSize, section.SizeOfRawData)))
+                if any(data):
+                    continue
+                incomplete = True
+                if not start <= address < end:
+                    name = section.Name.rstrip(b'\0').decode('ascii', errors='replace')
+                    self.restored_destination_ranges.append((start, end, name))
+                    self.restored_required_pages.update(range(
+                        start // PAGE_SIZE, (end - 1) // PAGE_SIZE + 1))
+            if incomplete:
+                self.trace_hooks.watch_restored_image(
+                    base, base + header.SizeOfImage,
+                    [(start, end) for start, end, _ in self.restored_destination_ranges])
+                self.add_event("restored_image_incomplete", address,
+                               image_base=header.ImageBase, allocation=base)
+                if self.progress:
+                    self.progress("continuing allocated image restoration")
+                return True
+            self.stop("emulation_reached_unpacked_entry", address,
+                      section="allocated_image", image_base=header.ImageBase, allocation=base,
+                      at_pe_entry=True, first_block=self.blocks == 1, block_count=self.blocks)
+            return True
+        return False
 
     def check_restored_entry(self, address):
         for start, end, name in self.packed_destination_ranges:
@@ -1037,6 +1195,10 @@ class Tracer(ApiHandlers):
         return False
 
     def restored_ranges(self):
+        if self.restored_image_pe is not None:
+            return [(section.VirtualAddress,
+                     section.VirtualAddress + max(section.Misc_VirtualSize, section.SizeOfRawData))
+                    for section in self.restored_image_pe.sections]
         ranges = []
         for page in self.written_destination_pages:
             for start, end, _ in self.packed_destination_ranges:
@@ -1256,6 +1418,8 @@ def run(input_path, final_path, output_dir, progress, diagnostics=None, arch=MOD
         except UcError as exc:
             error = str(exc)
 
+    if error is None and uc._hook_exception is not None:
+        error = f"hook callback: {uc._hook_exception}"
     if diagnostics:
         diagnostics.checkpoint(uc, blocks=tracer.blocks, stop_reason=tracer.stop_reason,
                                error=error, recent_blocks=list(tracer.recent_blocks))
@@ -1295,13 +1459,14 @@ def run(input_path, final_path, output_dir, progress, diagnostics=None, arch=MOD
     progress("rebuilding binary")
     try:
         ranges = tracer.restored_ranges()
-        dumped = dump_pe(uc.mem_read, mapped_start)
+        dump_base = tracer.restored_image_start if tracer.restored_image_start is not None else mapped_start
+        dumped = dump_pe(uc.mem_read, dump_base)
         if arch.bits == 32:
             preserve_import_lookups = import_module('.32bit.bootstrap_imports_32', __package__).preserve_import_lookups
             dumped = preserve_import_lookups(dumped, pe)
         output, reconstruction = reconstruct_imports(
             dumped, import_report, ranges,
-            api_targets=tracer.synthetic_import_targets)
+            api_targets=None if tracer.restored_image_start is not None else tracer.synthetic_import_targets)
         with load_pe(output) as rebuilt:
             import_metadata = import_address_metadata(
                 rebuilt, dict(import_report, wrapper_imports=reconstruction.get('wrapper_imports', [])))
