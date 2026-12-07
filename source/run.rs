@@ -188,7 +188,14 @@ fn install_environment(
 fn import_report(uc: &Engine, import_slots: &SlotMap<ImportKey>) -> Result<ImportReport> {
     let tracer = uc.data();
     let arch = tracer.arch;
-    let image_base = tracer.process.image_start;
+    let restored = tracer
+        .restored_image_start
+        .and_then(|start| tracer.restored_image_pe.as_ref().map(|pe| (start, pe)));
+    let input_image_base = tracer.process.image_start;
+    let image_base = restored.map_or(input_image_base, |(start, _)| start);
+    let image_end = restored.map_or(tracer.process.image_end, |(start, pe)| {
+        start + pe.image_size()
+    });
     let record = |key: &ImportKey, slot: u64, emu_address: u64| {
         ImportRecord::from_key(key, slot - image_base, Some(emu_address))
     };
@@ -200,6 +207,9 @@ fn import_report(uc: &Engine, import_slots: &SlotMap<ImportKey>) -> Result<Impor
         .collect();
     let mut resolved: Vec<ImportRecord> = Vec::new();
     for (slot, address) in &tracer.unpack.resolved_import_writes {
+        if !(image_base..image_end).contains(slot) {
+            continue;
+        }
         let target = tracer
             .imports
             .targets
@@ -224,24 +234,47 @@ fn import_report(uc: &Engine, import_slots: &SlotMap<ImportKey>) -> Result<Impor
             .get(&(base, windows::export_key(symbol)))
             .copied()
             .ok_or_else(|| error(format!("export missing for {} {}", module, symbol)))?;
-        bootstrap.push(record(key, slot, target));
+        bootstrap.push(ImportRecord::from_key(
+            key,
+            slot - input_image_base,
+            Some(target),
+        ));
         target_to_key.insert(target, key.clone());
     }
     let mut recovered: Vec<ImportRecord> = Vec::new();
-    for section in &tracer.discovery.sections {
-        let data = uc.mem_read_as_vec(section.start, (section.end - section.start) as usize)?;
+    let mut scan_section = |start: u64, end: u64| -> Result<()> {
+        let data = uc.mem_read_as_vec(start, (end - start) as usize)?;
         for offset in (0..data.len().saturating_sub(arch.ptr_len() - 1)).step_by(arch.ptr_len()) {
             let target = arch.read_ptr(&data, offset)?;
             let Some(key) = target_to_key.get(&target) else {
                 continue;
             };
-            let slot = section.start + offset as u64;
+            let slot = start + offset as u64;
             if tracer.unpack.resolved_import_writes.contains_key(&slot)
-                || import_slots.contains_key(slot)
+                || (restored.is_none() && import_slots.contains_key(slot))
             {
                 continue;
             }
-            recovered.push(record(key, slot, target));
+            let scanned = record(key, slot, target);
+            if restored.is_some() {
+                resolved.push(scanned);
+            } else {
+                recovered.push(scanned);
+            }
+        }
+        return Ok(());
+    };
+    if let Some((start, pe)) = restored {
+        for section in &pe.sections {
+            let section_start = start + u64::from(section.virtual_address);
+            scan_section(
+                section_start,
+                section_start + u64::from(section.mapped_size()),
+            )?;
+        }
+    } else {
+        for section in &tracer.discovery.sections {
+            scan_section(section.start, section.end)?;
         }
     }
     if let Platform::Bit32(_) = tracer.platform {
@@ -260,16 +293,16 @@ fn import_report(uc: &Engine, import_slots: &SlotMap<ImportKey>) -> Result<Impor
             }
         }
     }
+    resolved.sort_unstable_by_key(|record| record.slot_rva);
     let mut encoded: Vec<EncodedImport> = Vec::new();
     let arx = tracer
         .imports
         .arx
         .as_ref()
-        .filter(|arx| !arx.observations.is_empty());
+        .filter(|arx| restored.is_none() && !arx.observations.is_empty());
     let keys = &tracer.discovery.encoded_string_keys;
     if !keys.is_empty() || arx.is_some() {
-        let image =
-            uc.mem_read_as_vec(image_base, (tracer.process.image_end - image_base) as usize)?;
+        let image = uc.mem_read_as_vec(image_base, (image_end - image_base) as usize)?;
         if !keys.is_empty() {
             let decoder = XorImportDecoder {
                 image_base,
@@ -366,11 +399,16 @@ fn rebuild(
     let arch = options.arch;
     let tracer = uc.data();
     let ranges = tracer.restored_ranges();
+    let dump_start = tracer.restored_image_start.unwrap_or(mapped_start);
     let dumped = dump_pe(
         |address, buffer| Ok(uc.mem_read(address, buffer)?),
-        mapped_start,
+        dump_start,
     )?;
-    let mut dumped = write_devirt_section(uc, dumped)?;
+    let mut dumped = if tracer.restored_image_start.is_some() {
+        dumped
+    } else {
+        write_devirt_section(uc, dumped)?
+    };
     if arch.bits == 32 {
         dumped = preserve_import_lookups(dumped, pe)?;
     }
@@ -379,7 +417,11 @@ fn rebuild(
         dumped,
         report,
         &ranges,
-        Some(&tracer.imports.targets),
+        if tracer.restored_image_start.is_some() {
+            None
+        } else {
+            Some(&tracer.imports.targets)
+        },
     )?;
     let metadata = import_address_metadata(&rebuilt, report, &reconstruction)?;
     export(options.output, &rebuilt, &metadata)?;

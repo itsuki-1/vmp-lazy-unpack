@@ -89,7 +89,8 @@ pub fn prepare_import_storage(mut pe: Pe) -> Result<(Pe, ImportStorage)> {
         if raw_size != 0 {
             let end = (old_pointer + raw_size).min(length);
             let start = old_pointer.min(end);
-            pe.data_mut().extend_from_within(start as usize..end as usize);
+            pe.data_mut()
+                .extend_from_within(start as usize..end as usize);
         }
         headers_mut(pe.data_mut())?.sections[index]
             .pointer_to_raw_data
@@ -306,9 +307,9 @@ pub fn reconstruct_imports(
             let key = record.key();
             let emu_address = record.required_emu_address()?;
             if recovered
-                && !bootstrap_targets
+                && bootstrap_targets
                     .get(&key)
-                    .is_some_and(|targets| targets.contains(&emu_address))
+                    .is_some_and(|targets| !targets.contains(&emu_address))
             {
                 return Err(error("bootstrap import mismatch"));
             }
@@ -502,36 +503,42 @@ pub fn reconstruct_imports(
         .flat_map(|patch| patch.patch_file_offset..patch.patch_file_offset + patch.new_bytes.len())
         .collect();
     let mut occupied = HashSet::new();
-    let mut write_slot = |slot: u64, key: &ImportKey, delta: i32, old_value: u64| -> Result<SlotPatch> {
-        let offset = pe.file_offset(slot, arch.ptr)?;
-        let covered = offset..offset + arch.ptr_len();
-        if covered
-            .clone()
-            .any(|byte| occupied.contains(&byte) || instruction_patches.contains(&byte))
-        {
-            return Err(error("overlapping import slot patches"));
-        }
-        occupied.extend(covered);
-        let thunk = *thunks
-            .get(key)
-            .ok_or_else(|| error("import thunk is missing"))?;
-        let iat_va = destination_of(key)?;
-        let value = arch.sub_key(thunk, delta);
-        arch.write_ptr(&mut output, offset, value)?;
-        return Ok(SlotPatch {
-            slot_rva: slot,
-            file_offset: offset,
-            old_value,
-            new_value: value,
-            key: delta,
-            thunk_va: thunk,
-            iat_va,
-        });
-    };
+    let mut write_slot =
+        |slot: u64, key: &ImportKey, delta: i32, old_value: u64| -> Result<SlotPatch> {
+            let offset = pe.file_offset(slot, arch.ptr)?;
+            let covered = offset..offset + arch.ptr_len();
+            if covered
+                .clone()
+                .any(|byte| occupied.contains(&byte) || instruction_patches.contains(&byte))
+            {
+                return Err(error("overlapping import slot patches"));
+            }
+            occupied.extend(covered);
+            let thunk = *thunks
+                .get(key)
+                .ok_or_else(|| error("import thunk is missing"))?;
+            let iat_va = destination_of(key)?;
+            let value = arch.sub_key(thunk, delta);
+            arch.write_ptr(&mut output, offset, value)?;
+            return Ok(SlotPatch {
+                slot_rva: slot,
+                file_offset: offset,
+                old_value,
+                new_value: value,
+                key: delta,
+                thunk_va: thunk,
+                iat_va,
+            });
+        };
     let mut encoded_patches: Vec<SlotPatch> = Vec::new();
     for (slot, entry) in encoded.iter() {
         let record = entry.record;
-        encoded_patches.push(write_slot(slot, &entry.key, record.key, record.encoded_value)?);
+        encoded_patches.push(write_slot(
+            slot,
+            &entry.key,
+            record.key,
+            record.encoded_value,
+        )?);
     }
     let mut plain_patches: Vec<SlotPatch> = Vec::new();
     for (slot, entry) in selected.iter() {
@@ -719,8 +726,7 @@ fn scan_import_references(
                 mnemonic,
                 patch_file_offset,
                 old_bytes: clamped_slice(image, patch_rva, 4).to_vec(),
-                new_bytes: (backend.encode_reference)(&instruction, redirect.destination)?
-                    .to_vec(),
+                new_bytes: (backend.encode_reference)(&instruction, redirect.destination)?.to_vec(),
                 kind: PatchKind::Reference,
                 module: redirect.record.module.clone(),
                 symbol: redirect.record.symbol.clone(),

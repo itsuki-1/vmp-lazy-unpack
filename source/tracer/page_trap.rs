@@ -5,6 +5,7 @@ use std::rc::Rc;
 use x86rc_emu::{Access, InstructionHook, MemoryHook, Permission};
 
 use crate::error::Result;
+use crate::log::console;
 use crate::tracer::blocks::on_block;
 use crate::tracer::single_step::{finish, install_common};
 use crate::tracer::{fail, is_mapped, map_step_area, traps, Engine, Platform};
@@ -59,13 +60,21 @@ fn dispatch(uc: &mut Engine, (access, address, size, value): Trap) -> Result<()>
         return Ok(());
     }
     block(uc, address);
+    let dispatch_count = uc.data().trace.blocks;
+    if uc.data().trace.diagnostics.is_some()
+        && uc.data().restored_image_start.is_some()
+        && (dispatch_count <= 50 || dispatch_count % 1_000_000 == 0)
+    {
+        console(&format!(
+            "dispatch {} address 0x{:x} access {:?}",
+            dispatch_count, address, access
+        ));
+    }
     let ip = uc.reg_read(uc.data().arch.ip)?;
-    if !uc.data().stopped() && ip == address {
-        if uc.data().in_module(address) {
-            uc.mem_protect(round_down(address, PAGE_SIZE), PAGE_SIZE, Permission::ALL)?;
-        } else {
-            traps::on_invalid_memory(uc, access, address, size, value);
-        }
+    if !uc.data().stopped() && uc.data().in_module(address) {
+        uc.mem_protect(round_down(address, PAGE_SIZE), PAGE_SIZE, Permission::ALL)?;
+    } else if !uc.data().stopped() && ip == address {
+        traps::on_invalid_memory(uc, access, address, size, value);
     }
     return Ok(());
 }
@@ -147,6 +156,30 @@ pub fn run(uc: &mut Engine, entry: u64) -> Result<Option<String>> {
     let trap: Rc<RefCell<Option<Trap>>> = Rc::new(RefCell::new(None));
     let timestamp = Rc::new(Cell::new(0u64));
     let mut handles = Vec::new();
+    if uc.data().trace.diagnostics.is_some() {
+        let blocks = Rc::new(Cell::new(0u64));
+        handles.push(uc.add_block_hook(1, 0, move |uc: &mut Engine, address, _| {
+            let count = blocks.get() + 1;
+            blocks.set(count);
+            let interval = if uc.data().restored_image_start.is_some() {
+                1_000_000
+            } else {
+                100_000_000
+            };
+            if count % interval == 0 {
+                let tracer = uc.data();
+                console(&format!(
+                    "blocks {} rip 0x{:x} restored {}/{} finished {}",
+                    count,
+                    address,
+                    tracer.unpack.written_pages.len(),
+                    tracer.restored_required_pages.len(),
+                    tracer.restoration_finished
+                ));
+            }
+            Ok(())
+        }));
+    }
     install_common(uc, &mut handles);
     let captured = trap.clone();
     handles.push(uc.add_mem_hook(

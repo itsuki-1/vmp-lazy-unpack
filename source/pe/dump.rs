@@ -63,9 +63,6 @@ pub fn dump_pe(
     if header.magic != arch.magic || pe.directories.len() != IMAGE_NUMBEROF_DIRECTORY_ENTRIES {
         return Err(error("expected 16 data directories"));
     }
-    if header.image_base != image_base {
-        return Err(error("rebased image not supported"));
-    }
     let header_size = header.size_of_headers as usize;
     let image_size = u64::from(header.size_of_image);
     if header_size < table_end || header_size > MAX_HEADERS.min(header.size_of_image as usize) {
@@ -140,6 +137,12 @@ pub fn dump_pe(
         }
     }
     headers.clear_checksum();
+    match &mut headers.optional {
+        crate::pe::OptionalHeaderMut::Bit32(optional) => {
+            optional.image_base.set(LE, word(image_base)?)
+        }
+        crate::pe::OptionalHeaderMut::Bit64(optional) => optional.image_base.set(LE, image_base),
+    }
     with_optional!(headers.optional, |optional| {
         optional.size_of_headers.set(LE, word(raw_header_size)?);
         optional.size_of_image.set(LE, word(previous_end as usize)?);

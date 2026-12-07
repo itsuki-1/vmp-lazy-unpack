@@ -1,5 +1,7 @@
+use std::collections::BTreeSet;
+
 use serde_json::json;
-use x86rc_emu::Register;
+use x86rc_emu::{MemoryHook, Register};
 
 use crate::accelerate::crc::visit_crc_probe;
 use crate::accelerate::crc_legacy::{accelerate_crc, CrcAcceleration};
@@ -8,8 +10,10 @@ use crate::arch::Arch;
 use crate::error::Result;
 use crate::guest::read_ptr;
 use crate::imports::ImportTarget;
+use crate::log::console;
+use crate::pe::Pe;
 use crate::report::{hex, to_object, EventKind};
-use crate::tracer::writes::record_image_write;
+use crate::tracer::writes::{on_write, record_image_write};
 use crate::tracer::{add_event, bit32, bit64, fail, merge, read_register, stop, Engine, Platform};
 use crate::windows::PAGE_SIZE;
 use crate::x86::{DIRECTION_FLAG, REP_MOVSB, TRAP_FLAG, WOW64_CODE_SELECTOR};
@@ -72,10 +76,29 @@ pub fn on_block(uc: &mut Engine, address: u64) {
         return;
     }
     if let Some(target) = uc.data().imports.targets.get(&address).cloned() {
+        if uc.data().restoration_finished && target.handler.is_none() {
+            let allocation = uc.data().restored_image_start;
+            let block_count = uc.data().trace.blocks;
+            stop(
+                uc,
+                EventKind::EmulationReachedUnpackedEntry,
+                address,
+                to_object(json!({
+                    "section": "allocated_image_complete",
+                    "allocation": allocation,
+                    "exit_import": target.label(),
+                    "block_count": block_count,
+                })),
+            );
+            return;
+        }
         emulate_stub(uc, address, &target);
         return;
     }
     if !uc.data().in_module(address) {
+        if check_allocated_image_entry(uc, address) {
+            return;
+        }
         stop(
             uc,
             EventKind::ModuleExit,
@@ -89,6 +112,115 @@ pub fn on_block(uc: &mut Engine, address: u64) {
     {
         tracer.unpack.ordinary_blocks.insert(address);
     }
+}
+
+fn check_allocated_image_entry(uc: &mut Engine, address: u64) -> bool {
+    let candidate = uc
+        .data()
+        .process
+        .virtual_allocations
+        .iter()
+        .find(|(base, size)| **base <= address && address.wrapping_sub(**base) < **size)
+        .map(|(base, size)| (*base, *size));
+    let Some((base, allocation_size)) = candidate else {
+        return false;
+    };
+    let initial_size = allocation_size.min(PAGE_SIZE) as usize;
+    let Ok(data) = uc.mem_read_as_vec(base, initial_size) else {
+        return false;
+    };
+    let Ok(mut pe) = Pe::load(data) else {
+        return false;
+    };
+    if pe.optional_header.size_of_headers as usize > pe.data.len() {
+        if u64::from(pe.optional_header.size_of_headers) > allocation_size {
+            return false;
+        }
+        let Ok(data) = uc.mem_read_as_vec(base, pe.optional_header.size_of_headers as usize) else {
+            return false;
+        };
+        let Ok(reloaded) = Pe::load(data) else {
+            return false;
+        };
+        pe = reloaded;
+    }
+    let header = pe.optional_header;
+    let arch = uc.data().arch;
+    if pe.machine != arch.machine
+        || header.magic != arch.magic
+        || header.size_of_headers == 0
+        || u64::from(header.size_of_headers) > allocation_size
+        || header.size_of_image == 0
+        || u64::from(header.size_of_image) > allocation_size
+        || base.checked_add(u64::from(header.address_of_entry_point)) != Some(address)
+    {
+        return false;
+    }
+
+    let mut incomplete = false;
+    let mut destination_ranges = Vec::new();
+    let mut required_pages = BTreeSet::new();
+    for section in &pe.sections {
+        if section.virtual_size == 0 {
+            continue;
+        }
+        let start = base + u64::from(section.virtual_address);
+        let end = start + u64::from(section.virtual_size);
+        let read_size = section.virtual_size.max(section.size_of_raw_data) as usize;
+        let Ok(data) = uc.mem_read_as_vec(start, read_size) else {
+            return false;
+        };
+        if data.iter().any(|byte| *byte != 0) {
+            continue;
+        }
+        incomplete = true;
+        if start <= address && address < end {
+            continue;
+        }
+        destination_ranges.push((start, end, section.name_text()));
+        required_pages.extend(start / PAGE_SIZE..=(end - 1) / PAGE_SIZE);
+    }
+
+    let image_end = base + u64::from(header.size_of_image);
+    let tracer = uc.data_mut();
+    tracer.restored_image_start = Some(base);
+    tracer.restored_image_pe = Some(pe);
+    tracer.restored_destination_ranges = destination_ranges;
+    tracer.restored_required_pages = required_pages;
+    if incomplete {
+        if tracer.trace.diagnostics.is_some() {
+            console(&format!(
+                "restored image entry 0x{:x}; tracking {} pages",
+                base,
+                tracer.restored_required_pages.len()
+            ));
+        }
+        uc.add_mem_hook(
+            MemoryHook::Write,
+            base,
+            image_end - 1,
+            |uc: &mut Engine, _, address, size, value| {
+                on_write(uc, address, size, value);
+                Ok(true)
+            },
+        );
+        return true;
+    }
+    let block_count = uc.data().trace.blocks;
+    stop(
+        uc,
+        EventKind::EmulationReachedUnpackedEntry,
+        address,
+        to_object(json!({
+            "section": "allocated_image",
+            "image_base": header.image_base,
+            "allocation": base,
+            "at_pe_entry": true,
+            "first_block": block_count == 1,
+            "block_count": block_count,
+        })),
+    );
+    return true;
 }
 
 fn check_restored_entry(uc: &mut Engine, address: u64) -> bool {

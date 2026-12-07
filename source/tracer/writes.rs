@@ -1,6 +1,31 @@
 use crate::imports::bit64::arx::capture_snapshot;
+use crate::log::console;
 use crate::tracer::{Engine, Tracer};
 use crate::windows::PAGE_SIZE;
+
+fn restoration_complete(tracer: &Tracer) -> bool {
+    if tracer.restored_required_pages.is_empty() {
+        return false;
+    }
+    for (start, end, _) in &tracer.restored_destination_ranges {
+        let mut seen_write = false;
+        let mut pending_tail = false;
+        for page in start / PAGE_SIZE..=(end - 1) / PAGE_SIZE {
+            if tracer.unpack.written_pages.contains(&page) {
+                if pending_tail {
+                    return false;
+                }
+                seen_write = true;
+            } else {
+                pending_tail = true;
+            }
+        }
+        if !seen_write || pending_tail && tracer.restored_active_range == Some(*start) {
+            return false;
+        }
+    }
+    return true;
+}
 
 fn mark_written(tracer: &mut Tracer, address: u64, size: u64) -> bool {
     let end = address.saturating_add(size);
@@ -11,6 +36,39 @@ fn mark_written(tracer: &mut Tracer, address: u64, size: u64) -> bool {
             for page in left / PAGE_SIZE..=(right - 1) / PAGE_SIZE {
                 fresh |= tracer.unpack.written_pages.insert(page);
             }
+        }
+    }
+    for (start, range_end, _) in &tracer.restored_destination_ranges {
+        let (left, right) = (address.max(*start), end.min(*range_end));
+        if left < right {
+            tracer.restored_active_range = Some(*start);
+            for page in left / PAGE_SIZE..=(right - 1) / PAGE_SIZE {
+                fresh |= tracer.unpack.written_pages.insert(page);
+            }
+        }
+    }
+    if tracer.trace.diagnostics.is_some()
+        && fresh
+        && !tracer.restored_required_pages.is_empty()
+        && tracer.unpack.written_pages.len() == 1
+    {
+        console(&format!("first restored write 0x{:x}", address));
+    }
+    if tracer.trace.diagnostics.is_some()
+        && fresh
+        && !tracer.restored_required_pages.is_empty()
+        && tracer.unpack.written_pages.len() % 4096 == 0
+    {
+        console(&format!(
+            "restored pages {}/{}",
+            tracer.unpack.written_pages.len(),
+            tracer.restored_required_pages.len()
+        ));
+    }
+    if fresh && !tracer.restoration_finished && restoration_complete(tracer) {
+        tracer.restoration_finished = true;
+        if tracer.trace.diagnostics.is_some() {
+            console("restoration complete; waiting for unsupported restored API");
         }
     }
     return fresh;

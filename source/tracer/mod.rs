@@ -22,6 +22,7 @@ use crate::diagnostics::Diagnostics;
 use crate::error::{error, Error, Result};
 use crate::imports::bit64::arx::ArxImportDecoder;
 use crate::imports::Targets;
+use crate::pe::Pe;
 use crate::report::{Event, EventKind, Object};
 use crate::windows::files::FileModel;
 use crate::windows::{round_up, ExportKey, NTDLL, PAGE_SIZE};
@@ -128,6 +129,7 @@ pub struct Process {
     pub image_heap: (u64, u64),
     pub heap_allocations: HashMap<u64, u64>,
     pub local_allocations: HashSet<u64>,
+    pub virtual_allocations: BTreeMap<u64, u64>,
 }
 
 impl Process {
@@ -150,6 +152,7 @@ impl Process {
             image_heap: (0, 0),
             heap_allocations: HashMap::new(),
             local_allocations: HashSet::new(),
+            virtual_allocations: BTreeMap::new(),
         };
     }
 }
@@ -198,6 +201,12 @@ pub struct Tracer {
     pub trace: Trace,
     pub platform: Platform,
     pub failure: Option<Error>,
+    pub restored_image_start: Option<u64>,
+    pub restored_image_pe: Option<Pe>,
+    pub restored_destination_ranges: Vec<(u64, u64, String)>,
+    pub restored_required_pages: BTreeSet<u64>,
+    pub restored_active_range: Option<u64>,
+    pub restoration_finished: bool,
 }
 
 impl Tracer {
@@ -224,14 +233,36 @@ impl Tracer {
             },
             platform,
             failure: None,
+            restored_image_start: None,
+            restored_image_pe: None,
+            restored_destination_ranges: Vec::new(),
+            restored_required_pages: BTreeSet::new(),
+            restored_active_range: None,
+            restoration_finished: false,
         };
     }
 
     pub fn in_module(&self, address: u64) -> bool {
-        return self.process.image_start <= address && address < self.process.image_end;
+        if self.process.image_start <= address && address < self.process.image_end {
+            return true;
+        }
+        let Some(start) = self.restored_image_start else {
+            return false;
+        };
+        let Some(pe) = &self.restored_image_pe else {
+            return false;
+        };
+        let end = start.saturating_add(u64::from(pe.optional_header.size_of_image));
+        return start <= address && address < end;
     }
 
     pub fn image_range(&self) -> (u64, u64) {
+        if let (Some(start), Some(pe)) = (self.restored_image_start, &self.restored_image_pe) {
+            return (
+                start,
+                start.saturating_add(u64::from(pe.optional_header.size_of_image)),
+            );
+        }
         return (self.process.image_start, self.process.image_end);
     }
 
@@ -240,6 +271,16 @@ impl Tracer {
     }
 
     pub fn restored_ranges(&self) -> Vec<(u64, u64)> {
+        if let Some(pe) = &self.restored_image_pe {
+            return pe
+                .sections
+                .iter()
+                .map(|section| {
+                    let start = u64::from(section.virtual_address);
+                    (start, start + u64::from(section.mapped_size()))
+                })
+                .collect();
+        }
         let mut ranges: Vec<(u64, u64)> = self
             .unpack
             .written_pages
@@ -397,8 +438,6 @@ pub fn map_image_heap(uc: &mut Engine, start: u64) -> Result<()> {
     }
     let process = &mut uc.data_mut().process;
     process.image_heap = (start, end);
-    process.heap_cursor = start;
-    process.heap_end = end;
     Ok(())
 }
 
