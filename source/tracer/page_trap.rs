@@ -37,8 +37,14 @@ fn strip_executable(uc: &mut Engine) -> Result<()> {
 
 fn protect(uc: &mut Engine) -> Result<()> {
     map_step_area(uc, Permission::READ | Permission::WRITE)?;
-    for index in 0..uc.data().discovery.packed_ranges.len() {
-        let (start, end, _) = uc.data().discovery.packed_ranges[index];
+    let discovery = &uc.data().discovery;
+    let ranges: Vec<(u64, u64)> = discovery
+        .packed_ranges
+        .iter()
+        .chain(&discovery.loader_exit_ranges)
+        .map(|(start, end, _)| (*start, *end))
+        .collect();
+    for (start, end) in ranges {
         let (first, last) = (round_down(start, PAGE_SIZE), round_up(end, PAGE_SIZE));
         if last > first {
             uc.mem_protect(first, last - first, Permission::READ | Permission::WRITE)?;
@@ -85,18 +91,6 @@ fn dispatch(uc: &mut Engine, (access, address, size, value): Trap) -> Result<()>
 fn exit_points(uc: &Engine) -> BTreeSet<u64> {
     let discovery = &uc.data().discovery;
     let mut points = BTreeSet::from([discovery.entry_address]);
-    points.extend(
-        discovery
-            .crc_loops
-            .iter()
-            .map(|candidate| candidate.address),
-    );
-    points.extend(
-        discovery
-            .decompressors
-            .iter()
-            .flat_map(|decoders| decoders.candidates.keys().copied()),
-    );
     points.extend(discovery.stack_copy_candidates.iter().copied());
     return points;
 }

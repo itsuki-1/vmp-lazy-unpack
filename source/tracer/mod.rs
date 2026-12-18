@@ -11,20 +11,22 @@ use std::rc::Rc;
 
 use x86rc_emu::{Context, Permission, Register};
 
-use crate::accelerate::crc::Probe;
-use crate::accelerate::crc_legacy::CrcLoops;
-use crate::accelerate::lzma::DecoderAccelerator;
-use crate::api::Handler;
+use crate::api::{self, Handler};
 use crate::arch::Arch;
 use crate::binary::write_u32;
 use crate::catalog::Catalog;
 use crate::diagnostics::Diagnostics;
 use crate::error::{error, Error, Result};
 use crate::imports::bit64::arx::ArxImportDecoder;
-use crate::imports::Targets;
+use crate::imports::{ImportTarget, Symbol, Targets};
 use crate::report::{Event, EventKind, Object};
+use crate::windows::bit32::wow64::Bit32Modules;
+use crate::windows::bit64::process::Bit64Modules;
 use crate::windows::files::FileModel;
-use crate::windows::{round_up, ExportKey, NTDLL, PAGE_SIZE};
+use crate::windows::{
+    add_export_symbols, handler_key, map_emu_module, round_up, EmuModules, ExportKey, NTDLL,
+    PAGE_SIZE,
+};
 
 pub type Engine = x86rc_emu::Engine<Tracer>;
 
@@ -44,32 +46,24 @@ pub struct Discovery {
     pub entry_address: u64,
     pub sections: Vec<Section>,
     pub packed_ranges: Vec<(u64, u64, String)>,
-    pub crc_loops: CrcLoops,
-    pub crc_probe_heads: BTreeSet<u64>,
-    pub decompressors: Option<DecoderAccelerator>,
+    pub loader_exit_ranges: Vec<(u64, u64, String)>,
     pub stack_copy_candidates: HashSet<u64>,
     pub encoded_string_keys: Vec<u32>,
 }
 
+fn range_at(ranges: &[(u64, u64, String)], address: u64) -> Option<&(u64, u64, String)> {
+    return ranges
+        .iter()
+        .find(|(start, end, _)| *start <= address && address < *end);
+}
+
 impl Discovery {
     pub fn packed_range(&self, address: u64) -> Option<&(u64, u64, String)> {
-        return self
-            .packed_ranges
-            .iter()
-            .find(|(start, end, _)| *start <= address && address < *end);
+        return range_at(&self.packed_ranges, address);
     }
 
-    pub fn is_decoder(&self, address: u64) -> bool {
-        return self
-            .decompressors
-            .as_ref()
-            .is_some_and(|decoders| decoders.candidates.contains_key(&address));
-    }
-
-    pub fn is_special(&self, address: u64) -> bool {
-        return self.stack_copy_candidates.contains(&address)
-            || self.crc_loops.contains(address)
-            || self.is_decoder(address);
+    pub fn loader_exit_range(&self, address: u64) -> Option<&(u64, u64, String)> {
+        return range_at(&self.loader_exit_ranges, address);
     }
 }
 
@@ -78,7 +72,7 @@ pub struct KnownExports {
     pub fast_call: Option<u64>,
     pub fast_return: Option<u64>,
     pub wow64_transition: Option<u64>,
-    pub rtl_unwind: Option<u64>,
+    pub rtl_unwind: HashSet<u64>,
     pub rtl_unwind_ex: HashSet<u64>,
 }
 
@@ -95,17 +89,19 @@ impl KnownExports {
                     .copied()
             })
         };
-        let unwind_ex = ExportKey::Name("rtlunwindex".to_string());
+        let in_any_module = |name: &str| {
+            export_lookup
+                .iter()
+                .filter(|((_, key), _)| matches!(key, ExportKey::Name(export) if export == name))
+                .map(|(_, address)| *address)
+                .collect()
+        };
         return KnownExports {
             fast_call: find("kifastsystemcall"),
             fast_return: find("kifastsystemcallret"),
             wow64_transition: find("wow64transition"),
-            rtl_unwind: find("rtlunwind"),
-            rtl_unwind_ex: export_lookup
-                .iter()
-                .filter(|((_, key), _)| *key == unwind_ex)
-                .map(|(_, address)| *address)
-                .collect(),
+            rtl_unwind: in_any_module("rtlunwind"),
+            rtl_unwind_ex: in_any_module("rtlunwindex"),
         };
     }
 }
@@ -158,7 +154,6 @@ impl Process {
 pub struct Unpack {
     pub written_pages: HashSet<u64>,
     pub resolved_import_writes: BTreeMap<u64, u64>,
-    pub crc_probes: HashMap<u64, Probe>,
     pub ordinary_blocks: HashSet<u64>,
     pub stop_reason: Option<usize>,
 }
@@ -251,12 +246,26 @@ impl Tracer {
         return self.unpack.stop_reason.is_some();
     }
 
-    pub fn restored_ranges(&self) -> Vec<(u64, u64)> {
-        let mut ranges: Vec<(u64, u64)> = self
-            .unpack
-            .written_pages
+    pub fn restored_pages(&self, dirty: &[u64]) -> BTreeSet<u64> {
+        let ranges = &self.discovery.packed_ranges;
+        let packed = |page: &u64| {
+            ranges
+                .iter()
+                .any(|&(start, end, _)| start < (page + 1) * PAGE_SIZE && page * PAGE_SIZE < end)
+        };
+        return dirty
             .iter()
-            .flat_map(|&page| {
+            .map(|address| address / PAGE_SIZE)
+            .filter(packed)
+            .chain(self.unpack.written_pages.iter().copied())
+            .collect();
+    }
+
+    pub fn restored_ranges(&self, dirty: &[u64]) -> Vec<(u64, u64)> {
+        let mut ranges: Vec<(u64, u64)> = self
+            .restored_pages(dirty)
+            .into_iter()
+            .flat_map(|page| {
                 self.discovery
                     .packed_ranges
                     .iter()
@@ -412,6 +421,73 @@ pub fn map_image_heap(uc: &mut Engine, start: u64) -> Result<()> {
     process.heap_cursor = start;
     process.heap_end = end;
     Ok(())
+}
+
+pub fn load_emu_module(uc: &mut Engine, name: &str) -> Result<()> {
+    let tracer = uc.data();
+    let catalog = Rc::clone(&tracer.catalog);
+    let Ok(records) = catalog.exports(name) else {
+        return Ok(());
+    };
+    let mut symbols = BTreeSet::new();
+    add_export_symbols(&mut symbols, records)?;
+    let arch = tracer.arch;
+    // Module names alias bases (api sets, local paths), so the name count is
+    // not the number of slots in use.
+    let used: HashSet<u64> = tracer.process.module_bases.values().copied().collect();
+    let base = (0..)
+        .map(|index| arch.emu_module_base + index * arch.emu_module_stride)
+        .find(|base| !used.contains(base) && !is_mapped(uc, *base))
+        .ok_or_else(|| error("no free emulated module slot"))?;
+    let wow64 = match &tracer.platform {
+        Platform::Bit32(state) => Some(state.wow64),
+        Platform::Bit64(_) => None,
+    };
+    let argument_count =
+        |symbol: &str| api::bit32::handler(symbol).map(|handler| handler.argument_count);
+    let mut modules = EmuModules::default();
+    match wow64 {
+        Some(wow64) => {
+            let format = Bit32Modules {
+                wow64,
+                argument_count: &argument_count,
+            };
+            map_emu_module(uc, &catalog, &format, name, &symbols, base, &mut modules)?;
+        }
+        None => map_emu_module(
+            uc,
+            &catalog,
+            &Bit64Modules,
+            name,
+            &symbols,
+            base,
+            &mut modules,
+        )?,
+    }
+    let tracer = uc.data_mut();
+    for (target, key) in modules.target_labels {
+        let handler = match &key.1 {
+            Symbol::Name(name) => api::handler(&tracer.platform, &handler_key(name)),
+            Symbol::Ordinal(_) => None,
+        };
+        tracer
+            .imports
+            .targets
+            .insert(target, Rc::new(ImportTarget { key, handler }));
+    }
+    let process = &mut tracer.process;
+    let unwind_ex = ExportKey::Name("rtlunwindex".to_string());
+    process.known.rtl_unwind_ex.extend(
+        modules
+            .export_lookup
+            .iter()
+            .filter(|((_, key), _)| *key == unwind_ex)
+            .map(|(_, address)| *address),
+    );
+    process.export_lookup.extend(modules.export_lookup);
+    process.module_bases.extend(modules.module_bases);
+    process.module_paths.insert(base, catalog.module_path(name));
+    return Ok(());
 }
 
 pub fn try_heap_allocate(uc: &mut Engine, size: u64) -> Result<Option<u64>> {

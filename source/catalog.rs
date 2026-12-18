@@ -1,19 +1,23 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::cell::OnceCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::env;
 use std::fs::{self, File};
-use std::io::{BufWriter, Write};
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use iced_x86::Mnemonic;
+use object::pe::{
+    ImageDosHeader, ImageFileHeader, IMAGE_DOS_SIGNATURE, IMAGE_FILE_DLL, IMAGE_NT_SIGNATURE,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::arch::{for_machine, Arch};
-use crate::binary::read_u32;
+use crate::binary::{read_u16, read_u32};
 use crate::error::{error, Result};
 use crate::pe::Pe;
-use crate::windows::NTDLL;
+use crate::windows::{system32_path, NTDLL};
 use crate::x86::decode_all;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -36,11 +40,17 @@ pub struct WindowsVersion {
     pub suite_mask: u32,
 }
 
+struct LocalModule {
+    path: PathBuf,
+    exports: OnceCell<Vec<ExportRecord>>,
+}
+
 pub struct Catalog {
     pub directory: PathBuf,
     pub arch: &'static Arch,
     pub windows: WindowsVersion,
     pub modules: BTreeMap<String, Vec<ExportRecord>>,
+    local_modules: BTreeMap<String, LocalModule>,
     pub api_sets: BTreeMap<String, String>,
     pub ntdll_bytes: Rc<Vec<u8>>,
     machine: u16,
@@ -301,10 +311,27 @@ mod native {
     }
 }
 
+fn system_api_sets(system_dir: &Path) -> Result<BTreeMap<String, String>> {
+    let path = system_dir
+        .with_file_name("System32")
+        .join("apisetschema.dll");
+    let Some(pe) = fs::read(path).ok().and_then(|data| Pe::load(data).ok()) else {
+        return Ok(BTreeMap::new());
+    };
+    let Some(section) = pe
+        .sections
+        .iter()
+        .find(|section| section.name_trimmed() == b".apiset")
+    else {
+        return Err(error("apisetschema has no apiset section"));
+    };
+    return Ok(parse_api_set(pe.section_data(section)).unwrap_or_default());
+}
+
 fn read_system_modules(system_dir: &Path, arch: &Arch) -> Result<SystemModules> {
     let mut system = SystemModules {
         modules: BTreeMap::new(),
-        api_sets: BTreeMap::new(),
+        api_sets: system_api_sets(system_dir)?,
         ntdll_bytes: None,
     };
     let Ok(entries) = fs::read_dir(system_dir) else {
@@ -314,32 +341,20 @@ fn read_system_modules(system_dir: &Path, arch: &Arch) -> Result<SystemModules> 
         let Some(name) = entry.file_name().to_str().map(str::to_lowercase) else {
             continue;
         };
-        if !name.ends_with(".dll") {
-            continue;
-        }
         let Ok(data) = fs::read(entry.path()) else {
             continue;
         };
         let Ok(pe) = Pe::load(data) else {
             continue;
         };
+        if !pe.is_dll() {
+            continue;
+        }
         let Ok(exports) = module_exports(&pe, arch) else {
             continue;
         };
         if name == NTDLL {
             system.ntdll_bytes = Some(pe.data);
-        } else if name == "apisetschema.dll" {
-            let Some(section) = pe
-                .sections
-                .iter()
-                .find(|section| section.name_trimmed() == b".apiset")
-            else {
-                return Err(error("apisetschema has no apiset section"));
-            };
-            let Ok(api_sets) = parse_api_set(pe.section_data(section)) else {
-                continue;
-            };
-            system.api_sets = api_sets;
         }
         system.modules.insert(name, exports);
     }
@@ -377,12 +392,32 @@ fn capture(output: &Path, arch: &'static Arch) -> Result<()> {
         arch,
         windows,
         modules: system.modules,
+        local_modules: BTreeMap::new(),
         api_sets: system.api_sets,
         ntdll_bytes,
         machine: arch.machine,
         declared_wow64,
     };
     return catalog.write();
+}
+
+fn is_dll_image(path: &Path) -> bool {
+    let headers = || -> Result<(u16, u32, u16)> {
+        let mut file = File::open(path)?;
+        let mut dos = [0u8; size_of::<ImageDosHeader>()];
+        file.read_exact(&mut dos)?;
+        file.seek(SeekFrom::Start(u64::from(read_u32(&dos, dos.len() - 4)?)))?;
+        let mut nt = [0u8; 4 + size_of::<ImageFileHeader>()];
+        file.read_exact(&mut nt)?;
+        Ok((
+            read_u16(&dos, 0)?,
+            read_u32(&nt, 0)?,
+            read_u16(&nt, nt.len() - 2)?,
+        ))
+    };
+    headers().is_ok_and(|(dos, nt, flags)| {
+        dos == IMAGE_DOS_SIGNATURE && nt == IMAGE_NT_SIGNATURE && flags & IMAGE_FILE_DLL.0 != 0
+    })
 }
 
 fn override_ntdll_syscalls(
@@ -493,11 +528,53 @@ impl Catalog {
             arch,
             windows,
             modules,
+            local_modules: BTreeMap::new(),
             api_sets: document.api_sets,
             ntdll_bytes,
             machine,
             declared_wow64: document.wow64,
         });
+    }
+
+    pub fn add_local_modules(&mut self, input: &Path) {
+        let Some(entries) = input.parent().and_then(|parent| fs::read_dir(parent).ok()) else {
+            return;
+        };
+        for path in entries.flatten().map(|entry| entry.path()) {
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            let name = name.to_lowercase();
+            if name.is_ascii()
+                && !self.modules.contains_key(&name)
+                && !self.api_sets.contains_key(&name)
+                && is_dll_image(&path)
+            {
+                let exports = OnceCell::new();
+                self.local_modules
+                    .entry(name)
+                    .or_insert(LocalModule { path, exports });
+            }
+        }
+    }
+
+    pub fn module_names(&self) -> impl Iterator<Item = &str> {
+        return self
+            .modules
+            .keys()
+            .chain(self.local_modules.keys())
+            .map(String::as_str);
+    }
+
+    pub fn is_local_module(&self, name: &str) -> bool {
+        return self.local_modules.contains_key(name);
+    }
+
+    pub fn module_path(&self, name: &str) -> String {
+        return match self.local_modules.get(name) {
+            Some(module) => module.path.display().to_string(),
+            None => system32_path(name),
+        };
     }
 
     pub fn wow64(&self) -> Result<bool> {
@@ -509,6 +586,37 @@ impl Catalog {
             .iter()
             .any(|record| record.name.as_deref() == Some("Wow64Transition"));
         return Ok(self.declared_wow64.unwrap_or(transition));
+    }
+
+    pub fn stub_indexes(
+        &self,
+        module_name: &str,
+        used: &BTreeSet<u64>,
+    ) -> Result<BTreeMap<u64, u64>> {
+        if module_name != NTDLL {
+            return Ok(used.iter().map(|&index| (index, index)).collect());
+        }
+        let addresses: HashMap<u64, u32> = Pe::load(Rc::clone(&self.ntdll_bytes))?
+            .exports()?
+            .into_iter()
+            .filter_map(|export| Some((export.ordinal.checked_sub(1)?, export.address)))
+            .collect();
+        let by_index = used
+            .iter()
+            .map(|&index| {
+                let address = addresses
+                    .get(&index)
+                    .ok_or_else(|| error(format!("ntdll export index {} missing", index)))?;
+                return Ok((index, *address));
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut ranks: Vec<u32> = by_index.iter().map(|&(_, address)| address).collect();
+        ranks.sort_unstable();
+        ranks.dedup();
+        return Ok(by_index
+            .into_iter()
+            .map(|(index, address)| (index, ranks.partition_point(|&rank| rank < address) as u64))
+            .collect());
     }
 
     pub fn exports(&self, name: &str) -> Result<&[ExportRecord]> {
@@ -523,11 +631,18 @@ impl Catalog {
             }
             current = target;
         }
-        return self
-            .modules
+        if let Some(exports) = self.modules.get(current) {
+            return Ok(exports);
+        }
+        let module = self
+            .local_modules
             .get(current)
-            .map(Vec::as_slice)
-            .ok_or_else(|| error(format!("module missing from catalog {}", current)));
+            .ok_or_else(|| error(format!("module missing from catalog {}", current)))?;
+        if let Some(exports) = module.exports.get() {
+            return Ok(exports);
+        }
+        let exports = module_exports(&Pe::load(fs::read(&module.path)?)?, self.arch)?;
+        return Ok(module.exports.get_or_init(|| exports));
     }
 
     pub fn syscall_catalog(&self) -> Result<HashMap<u64, Vec<String>>> {

@@ -1,4 +1,3 @@
-pub mod accelerate;
 pub mod api;
 pub mod arch;
 pub mod binary;
@@ -8,6 +7,7 @@ pub mod error;
 pub mod guest;
 pub mod imports;
 pub mod log;
+pub mod metadata;
 pub mod pe;
 pub mod report;
 pub mod run;

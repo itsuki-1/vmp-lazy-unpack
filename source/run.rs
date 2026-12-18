@@ -12,26 +12,25 @@ use serde::Serialize;
 use serde_json::json;
 use x86rc_emu::Permission;
 
-use crate::accelerate::crc::discover_crc_probe_heads;
-use crate::accelerate::crc_legacy::discover_crc_loops;
-use crate::accelerate::lzma::{discover_lzma_candidates, DecoderAccelerator};
-use crate::accelerate::{bit32 as accelerate32, bit64 as accelerate64, Convention};
 use crate::api;
 use crate::arch::{for_pe, Arch};
 use crate::binary::find_all;
 use crate::catalog::Catalog;
 use crate::diagnostics::Diagnostics;
 use crate::error::{error, Result};
+use crate::guest;
 use crate::imports::bit32::bootstrap::preserve_import_lookups;
 use crate::imports::bit64::arx::ArxImportDecoder;
-use crate::imports::static_only::{recover_static_imports, static_import_metadata};
+use crate::imports::static_only::{
+    find_static_imports, recover_static_imports, static_import_metadata,
+};
 use crate::imports::xor::{recover_keys, XorImportDecoder};
 use crate::imports::{
-    backend_for, console_reconstruction, import_address_metadata, reconstruct_imports,
-    EncodedImport, Exceptions, ImportKey, ImportRecord, ImportReport, ImportTarget, Reconstruction,
-    SlotMap, Symbol, Targets,
+    backend_for, console_reconstruction, import_address_metadata, reconstruct_imports, Exceptions,
+    ImportKey, ImportRecord, ImportReport, ImportTarget, Reconstruction, SlotMap, Symbol, Targets,
 };
 use crate::log::console;
+use crate::metadata;
 use crate::pe::dump::dump_pe;
 use crate::pe::Pe;
 use crate::report::{to_object, EventKind};
@@ -44,7 +43,7 @@ use crate::windows::{
 };
 use crate::x86::REP_MOVSB;
 
-const DEVIRT_SECTION_NAME: [u8; 8] = *b".devirt\0";
+const HEAP_SECTION_NAME: [u8; 8] = *b".heapdmp";
 const IMPORT_SECTION_NAME: [u8; 8] = *b".idata\0\0";
 
 pub struct Options<'a> {
@@ -57,28 +56,12 @@ pub struct Options<'a> {
     pub imports_only: bool,
 }
 
-fn convention_of(arch: &Arch) -> &'static Convention {
-    if arch.bits == 32 {
-        return &accelerate32::CONVENTION;
-    }
-    return &accelerate64::CONVENTION;
-}
-
 fn discover(
     uc: &mut Engine,
     pe: &Pe,
     (image_start, image_end): (u64, u64),
     entry: u64,
 ) -> Result<()> {
-    let arch = uc.data().arch;
-    let convention = convention_of(arch);
-    let crc_loops = discover_crc_loops(pe, convention);
-    let crc_probe_heads: BTreeSet<u64> = discover_crc_probe_heads(pe, arch.bits)
-        .into_iter()
-        .filter(|head| !crc_loops.contains(*head))
-        .collect();
-    let sites = discover_lzma_candidates(pe, convention);
-    let decompressors = DecoderAccelerator::new(pe, &sites, convention);
     let mut stack_copy_candidates = HashSet::new();
     for section in &pe.sections {
         let section_start = image_start + u64::from(section.virtual_address);
@@ -105,19 +88,32 @@ fn discover(
             virtual_size: section.virtual_size.into(),
         });
     }
-    let packed_ranges = ranges
+    let packed_ranges: Vec<(u64, u64, String)> = ranges
         .iter()
         .zip(&sections)
         .filter(|(_, section)| section.size_of_raw_data == 0 && section.virtual_size != 0)
+        .map(|(range, _)| (range.start, range.end, range.name.clone()))
+        .collect();
+    // Without packed sections, leaving the vm for another code section is the
+    // original entry. An input entered in its code section is a loader instead,
+    // whose payload is followed once it is mapped (see `mapped_image`).
+    let text_entry = is_text_entrypoint(pe);
+    let loader_exit_ranges = ranges
+        .iter()
+        .zip(&sections)
+        .filter(|(range, section)| {
+            packed_ranges.is_empty()
+                && !text_entry
+                && section.is_executable()
+                && !(range.start..range.end).contains(&entry)
+        })
         .map(|(range, _)| (range.start, range.end, range.name.clone()))
         .collect();
     uc.data_mut().discovery = Discovery {
         entry_address: entry,
         sections: ranges,
         packed_ranges,
-        crc_loops,
-        crc_probe_heads,
-        decompressors: Some(decompressors),
+        loader_exit_ranges,
         stack_copy_candidates,
         encoded_string_keys: Vec::new(),
     };
@@ -153,7 +149,7 @@ fn install_environment(uc: &mut Engine, environment: Environment, input: &Path) 
         .modules
         .module_bases
         .iter()
-        .map(|(name, base)| (*base, windows::system32_path(name)))
+        .map(|(name, base)| (*base, tracer.catalog.module_path(name)))
         .collect();
     process
         .module_paths
@@ -257,12 +253,7 @@ fn import_report(uc: &Engine, import_slots: &SlotMap<ImportKey>) -> Result<Impor
     let record = |key: &ImportKey, slot: u64, emu_address: u64| {
         ImportRecord::from_key(key, slot - image_base, Some(emu_address))
     };
-    let mut target_to_key: HashMap<u64, ImportKey> = tracer
-        .imports
-        .targets
-        .iter()
-        .map(|(address, target)| (*address, target.key.clone()))
-        .collect();
+    let mut target_to_key: HashMap<u64, &ImportKey> = HashMap::new();
     let mut resolved: Vec<ImportRecord> = Vec::new();
     for (slot, address) in &tracer.unpack.resolved_import_writes {
         let target = tracer
@@ -290,7 +281,7 @@ fn import_report(uc: &Engine, import_slots: &SlotMap<ImportKey>) -> Result<Impor
             .copied()
             .ok_or_else(|| error(format!("export missing for {} {}", module, symbol)))?;
         bootstrap.push(record(key, slot, target));
-        target_to_key.insert(target, key.clone());
+        target_to_key.insert(target, key);
     }
     let mut recovered: Vec<ImportRecord> = Vec::new();
     for section in &tracer.discovery.sections {
@@ -309,47 +300,27 @@ fn import_report(uc: &Engine, import_slots: &SlotMap<ImportKey>) -> Result<Impor
             recovered.push(record(key, slot, target));
         }
     }
-    if let Platform::Bit32(_) = tracer.platform {
-        let bootstrap_keys: HashSet<ImportKey> = bootstrap.iter().map(ImportRecord::key).collect();
-        for scanned in std::mem::take(&mut recovered) {
-            let slot_va = image_base + scanned.slot_rva;
-            if bootstrap_keys.contains(&scanned.key()) {
-                recovered.push(scanned);
-            } else if tracer
-                .discovery
-                .packed_ranges
-                .iter()
-                .any(|(start, end, _)| *start <= slot_va && slot_va + arch.ptr <= *end)
-            {
-                resolved.push(scanned);
-            }
-        }
-    }
-    let mut encoded: Vec<EncodedImport> = Vec::new();
     let arx = tracer
         .imports
         .arx
         .as_ref()
         .filter(|arx| !arx.observations.is_empty());
-    let keys = &tracer.discovery.encoded_string_keys;
-    if !keys.is_empty() || arx.is_some() {
-        let image =
-            uc.mem_read_as_vec(image_base, (tracer.process.image_end - image_base) as usize)?;
-        if !keys.is_empty() {
-            let decoder = XorImportDecoder {
-                image_base,
-                module_bases: &tracer.process.module_bases,
-                export_lookup: Some(&tracer.process.export_lookup),
-                catalog: &tracer.catalog,
-                string_keys: keys,
-                arch,
-                require_initialized: false,
-            };
-            encoded = decoder.recover(&image)?.imports;
-        }
-        if let Some(arx) = arx.filter(|_| encoded.is_empty()) {
-            encoded = arx.recover(&image, &tracer.imports.targets)?;
-        }
+    let image = uc.mem_read_as_vec(image_base, (tracer.process.image_end - image_base) as usize)?;
+    let bootstrap_modules: BTreeSet<&str> =
+        import_slots.iter().map(|(_, key)| key.0.as_str()).collect();
+    let decoder = XorImportDecoder {
+        image_base,
+        module_bases: &tracer.process.module_bases,
+        export_lookup: Some(&tracer.process.export_lookup),
+        catalog: &tracer.catalog,
+        string_keys: &tracer.discovery.encoded_string_keys,
+        bootstrap_modules: &bootstrap_modules,
+        arch,
+        require_initialized: false,
+    };
+    let mut encoded = decoder.recover(&image)?.imports;
+    if let Some(arx) = arx.filter(|_| encoded.is_empty()) {
+        encoded = arx.recover(&image, &tracer.imports.targets)?;
     }
     return Ok(ImportReport {
         image_base,
@@ -390,7 +361,7 @@ fn export(output: &Path, rebuilt: &Pe, metadata: &impl Serialize) -> Result<()> 
     return Ok(());
 }
 
-fn write_devirt_section(uc: &Engine, pe: Pe) -> Result<Pe> {
+fn write_heap_section(uc: &Engine, pe: Pe) -> Result<Pe> {
     let tracer = uc.data();
     let arch = tracer.arch;
     let process = &tracer.process;
@@ -417,7 +388,7 @@ fn write_devirt_section(uc: &Engine, pe: Pe) -> Result<Pe> {
     }
     let content = uc.mem_read_as_vec(start, (end - start) as usize)?;
     let characteristics = IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE;
-    pe.append_section(DEVIRT_SECTION_NAME, &content, characteristics)?
+    pe.append_section(HEAP_SECTION_NAME, &content, characteristics)?
         .append_section(IMPORT_SECTION_NAME, &[], characteristics)
 }
 
@@ -430,12 +401,12 @@ fn rebuild(
 ) -> Result<Reconstruction> {
     let arch = options.arch;
     let tracer = uc.data();
-    let ranges = tracer.restored_ranges();
+    let ranges = tracer.restored_ranges(&uc.mem_dirty_pages());
     let dumped = dump_pe(
         |address, buffer| Ok(uc.mem_read(address, buffer)?),
         mapped_start,
     )?;
-    let mut dumped = write_devirt_section(uc, dumped)?;
+    let mut dumped = write_heap_section(uc, dumped)?;
     if arch.bits == 32 {
         dumped = preserve_import_lookups(dumped, pe)?;
     }
@@ -446,6 +417,20 @@ fn rebuild(
         &ranges,
         Some(&tracer.imports.targets),
     )?;
+    let module = options.output.file_name().unwrap_or_default();
+    let appended = metadata::append(
+        uc,
+        &rebuilt,
+        &reconstruction.patches,
+        &module.to_string_lossy(),
+    );
+    let rebuilt = match appended {
+        Ok(appended) => appended,
+        Err(failure) => {
+            console(&format!("devirt output failed {}", failure.0));
+            rebuilt
+        }
+    };
     let metadata = import_address_metadata(&rebuilt, report, &reconstruction)?;
     export(options.output, &rebuilt, &metadata)?;
     return Ok(reconstruction);
@@ -510,14 +495,33 @@ fn start(
         .collect();
     tracer.imports.syscall_catalog = syscalls;
     console(&format!(
-        "completed in {:.1} seconds",
+        "finished in {:.1} seconds",
         setup_finished.elapsed().as_secs_f64()
     ));
     return Ok((uc, mapped_start));
 }
 
-fn unpack(options: &Options, pe: &Pe, catalog: &Rc<Catalog>) -> Result<()> {
-    let started = Instant::now();
+fn is_text_entrypoint(pe: &Pe) -> bool {
+    let entry = u64::from(pe.optional_header.address_of_entry_point);
+    let code = pe.sections.iter().find(|section| {
+        section.is_executable() && section.characteristics & IMAGE_SCN_MEM_READ.0 != 0
+    });
+    return code.is_some_and(|section| {
+        u64::from(section.virtual_address) <= entry && entry < section.end_rva()
+    });
+}
+
+/// Emulation stopped at the unpacked entry. `mapped` is the image the input
+/// mapped and entered itself when it is a loader for the protected payload;
+/// `image_start` is where the unpacked image lives.
+struct Emulation {
+    uc: Engine,
+    image_start: u64,
+    report: ImportReport,
+    mapped: Option<Pe>,
+}
+
+fn emulate_to_entry(options: &Options, pe: &Pe, catalog: &Rc<Catalog>) -> Result<Emulation> {
     let image_base = pe.optional_header.image_base;
     let entry = windows::entry_point(pe);
     let image_end = image_base + pe.image_size();
@@ -530,6 +534,10 @@ fn unpack(options: &Options, pe: &Pe, catalog: &Rc<Catalog>) -> Result<()> {
         .map(|name| name.to_string_lossy().to_string())
         .unwrap_or_default();
     console(&format!("loaded {} entry 0x{:x}", name, entry));
+    let text_entry = is_text_entrypoint(pe);
+    if text_entry {
+        console("entrypoint outside vm, following loader");
+    }
     let import_slots = collect_imports(pe)?;
     let (mut uc, mapped_start) = start(options, pe, catalog, &name, &import_slots)?;
     let entry_started = Instant::now();
@@ -553,27 +561,93 @@ fn unpack(options: &Options, pe: &Pe, catalog: &Rc<Catalog>) -> Result<()> {
         enter_mapped_image(&mut uc, &image, entry)?;
         mapped = Some((image, slots));
     };
-    let (pe, import_slots, mapped_start) = match &mapped {
-        Some((image, slots)) => (image, slots, image.optional_header.image_base),
-        None => (pe, &import_slots, mapped_start),
-    };
     let stop_reason = uc.data().stop_reason();
     let reached =
         stop_reason.is_some_and(|event| event.kind == EventKind::EmulationReachedUnpackedEntry);
     if failure.is_some() || !reached {
-        let reason = stop_reason.map_or("no_stop".to_string(), |event| event.kind.name());
-        return Err(error(format!(
-            "unpack failed {}",
-            failure.unwrap_or(reason)
-        )));
+        let reason = failure.unwrap_or_else(|| {
+            stop_reason.map_or("no_stop".to_string(), |event| event.kind.name())
+        });
+        if text_entry && mapped.is_none() {
+            return Err(error(format!(
+                "entrypoint outside vm and no mapped payload found ({})",
+                reason
+            )));
+        }
+        return Err(error(format!("unpack failed {}", reason)));
     }
     console(&format!(
         "entrypoint reached in {:.1} seconds",
         entry_started.elapsed().as_secs_f64()
     ));
-    let report = import_report(&uc, import_slots)?;
+    let (import_slots, image_start, mapped) = match mapped {
+        Some((image, slots)) => (slots, image.optional_header.image_base, Some(image)),
+        None => (import_slots, mapped_start, None),
+    };
+    let report = import_report(&uc, &import_slots)?;
+    return Ok(Emulation {
+        uc,
+        image_start,
+        report,
+        mapped,
+    });
+}
+
+fn recover_emulated_imports(options: &Options, mut pe: Pe, catalog: &Rc<Catalog>) -> Result<()> {
+    let Emulation {
+        uc, report, mapped, ..
+    } = emulate_to_entry(options, &pe, catalog)?;
+    if mapped.is_some() {
+        return Err(error(
+            "imports only mode cannot patch a payload the input maps itself, run a full unpack",
+        ));
+    }
+    let arch = options.arch;
+    let slots = report
+        .encoded_imports
+        .iter()
+        .map(|record| record.slot_rva)
+        .chain(report.resolved_imports.iter().map(|record| record.slot_rva));
+    for slot in slots {
+        let offset = pe.file_offset(slot, arch.ptr)?;
+        let value = guest::read_ptr(&uc, arch, report.image_base + slot)?;
+        arch.write_ptr(pe.data_mut(), offset, value)?;
+    }
+    let ranges: Vec<(u64, u64)> = pe
+        .sections
+        .iter()
+        .map(|section| (u64::from(section.virtual_address), section.end_rva()))
+        .collect();
+    let evidence = ImportReport {
+        recovered_iat: Vec::new(),
+        ..report
+    };
+    let (rebuilt, reconstruction) = reconstruct_imports(
+        backend_for(arch),
+        pe,
+        &evidence,
+        &ranges,
+        Some(&uc.data().imports.targets),
+    )?;
+    let metadata = import_address_metadata(&rebuilt, &evidence, &reconstruction)?;
+    export(options.output, &rebuilt, &metadata)?;
+    console_reconstruction(&reconstruction);
+    return Ok(());
+}
+
+fn unpack(options: &Options, pe: &Pe, catalog: &Rc<Catalog>) -> Result<()> {
+    let Emulation {
+        uc,
+        image_start,
+        report,
+        mapped,
+    } = emulate_to_entry(options, pe, catalog)?;
+    let pe = mapped.as_ref().unwrap_or(pe);
+    if uc.data().discovery.packed_ranges.is_empty() {
+        return Err(error("file not packed"));
+    }
     console("rebuilding binary");
-    let reconstruction = rebuild(&uc, pe, &report, options, mapped_start)
+    let reconstruction = rebuild(&uc, pe, &report, options, image_start)
         .map_err(|failure| error(format!("export failed {}", failure.0)))?;
     console("export complete");
     console_reconstruction(&reconstruction);
@@ -584,29 +658,43 @@ fn unpack(options: &Options, pe: &Pe, catalog: &Rc<Catalog>) -> Result<()> {
         }
         Exceptions::Repaired { .. } => {}
     }
-    console(&format!(
-        "{} seconds elapsed",
-        started.elapsed().as_secs_f64().round()
-    ));
+    return Ok(());
+}
+
+fn recover_imports(options: &Options, pe: Pe, catalog: &Rc<Catalog>) -> Result<()> {
+    let recovered = find_static_imports(&pe, catalog, options.arch)?;
+    if recovered.imports.is_empty() {
+        return recover_emulated_imports(options, pe, catalog);
+    }
+    let (rebuilt, reconstruction) = recover_static_imports(pe, options.arch, &recovered)?;
+    let metadata = static_import_metadata(&rebuilt, &recovered, &reconstruction)?;
+    export(options.output, &rebuilt, &metadata)?;
+    console_reconstruction(&reconstruction);
     return Ok(());
 }
 
 pub fn run(options: &Options) -> Result<()> {
-    let catalog = Rc::new(Catalog::open(options.project_root, options.arch)?);
+    let started = Instant::now();
     let bytes = fs::read(options.input)?;
-    if options.imports_only {
-        let pe = Pe::parse(bytes)?;
-        ensure_arch(&pe, options.arch)?;
-        let (rebuilt, reconstruction, recovered) =
-            recover_static_imports(pe, &catalog, options.arch)?;
-        let metadata = static_import_metadata(&rebuilt, &recovered, &reconstruction)?;
-        export(options.output, &rebuilt, &metadata)?;
-        console_reconstruction(&reconstruction);
-        return Ok(());
-    }
-    let pe = Pe::load(bytes)?;
+    let pe = if options.imports_only {
+        Pe::parse(bytes)?
+    } else {
+        Pe::load(bytes)?
+    };
     ensure_arch(&pe, options.arch)?;
-    return unpack(options, &pe, &catalog);
+    let mut catalog = Catalog::open(options.project_root, options.arch)?;
+    catalog.add_local_modules(options.input);
+    let catalog = Rc::new(catalog);
+    if options.imports_only {
+        recover_imports(options, pe, &catalog)?;
+    } else {
+        unpack(options, &pe, &catalog)?;
+    }
+    console(&format!(
+        "{:.1} seconds elapsed",
+        started.elapsed().as_secs_f64()
+    ));
+    return Ok(());
 }
 
 pub fn project_root() -> PathBuf {

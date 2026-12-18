@@ -154,6 +154,7 @@ pub struct Patch {
     pub kind: PatchKind,
     pub module: String,
     pub symbol: Symbol,
+    pub loaded_register: Option<u8>,
 }
 
 impl Patch {
@@ -250,7 +251,7 @@ impl<V> Default for SlotMap<V> {
 
 pub struct Redirect<'a> {
     pub destination: u64,
-    pub record: &'a ImportRecord,
+    pub key: &'a ImportKey,
 }
 
 pub struct Backend {
@@ -261,7 +262,6 @@ pub struct Backend {
     pub encode_reference: fn(&Instruction, u64) -> Result<[u8; 4]>,
     pub encode_thunk: fn(u64, u64) -> Result<[u8; 6]>,
     pub thunk_target: fn(&[u8], usize, u64) -> Result<u64>,
-    pub scans_api_wrappers: bool,
 }
 
 pub fn backend_for(arch: &Arch) -> &'static Backend {
@@ -376,30 +376,18 @@ pub fn import_address_metadata(
 }
 
 pub fn console_reconstruction(reconstruction: &Reconstruction) {
-    let count = |wrapper: bool, mnemonic: Mnemonic| {
+    let count = |mnemonic: Mnemonic| {
         reconstruction
             .patches
             .iter()
-            .filter(|patch| patch.is_wrapper() == wrapper && patch.mnemonic == mnemonic)
+            .filter(|patch| patch.is_wrapper() && patch.mnemonic == mnemonic)
             .count()
     };
     console(&format!("{} iat entries", reconstruction.import_count));
     console(&format!(
-        "static calls {} jumps {} loads {} pushes {}",
-        count(false, Mnemonic::Call),
-        count(false, Mnemonic::Jmp),
-        count(false, Mnemonic::Mov),
-        count(false, Mnemonic::Push)
-    ));
-    console(&format!(
-        "wrapper calls {} jumps {}",
-        count(true, Mnemonic::Call),
-        count(true, Mnemonic::Jmp)
-    ));
-    console(&format!(
-        "slots plain {} encoded {}",
-        reconstruction.plain_slot_patches.len(),
-        reconstruction.encoded_slot_patches.len()
+        "{} calls {} jumps",
+        count(Mnemonic::Call),
+        count(Mnemonic::Jmp)
     ));
     console(&format!("{} resolutions", reconstruction.patches.len()));
 }

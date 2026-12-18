@@ -1,12 +1,9 @@
-use std::collections::HashSet;
-use std::rc::Rc;
-
 use serde_json::{json, Value};
 use x86rc_emu::Permission;
 
 use crate::api::{
-    self, bit32, entry, file, finish_query, writable_range, write_region, ApiResult, Arguments,
-    Call, Handler, Query, Reply, ReturnLength, Target,
+    bit32, entry, file, finish_query, writable_range, write_region, ApiResult, Arguments, Call,
+    Handler, Query, Reply, ReturnLength, Target,
 };
 use crate::binary;
 use crate::error::{error, Result};
@@ -15,22 +12,21 @@ use crate::guest::{
     read_unicode_string, read_utf16, unicode_string_header, utf16_bytes, write_ptr_if_set,
     write_u32_if_set, write_u64_if_set,
 };
-use crate::imports::{ImportTarget, Symbol};
 use crate::report::{hex, to_object, Object};
-use crate::tracer::{heap_allocate, is_mapped, try_heap_allocate, Engine, Platform, Process};
+use crate::tracer::{heap_allocate, load_emu_module, try_heap_allocate, Engine, Platform, Process};
 use crate::windows::constants::{
-    ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_MOD_NOT_FOUND,
-    ERROR_NOACCESS, ERROR_NOT_ENOUGH_MEMORY, MEM_COMMIT, MEM_FREE, MEM_IMAGE, MEM_MAPPED,
-    MEM_PRIVATE, PROCESS_ID, STATUS_ACCESS_DENIED, STATUS_ACCESS_VIOLATION, STATUS_BUFFER_TOO_SMALL,
-    STATUS_DATATYPE_MISALIGNMENT, STATUS_INFO_LENGTH_MISMATCH, STATUS_INVALID_ADDRESS,
-    STATUS_INVALID_HANDLE, STATUS_INVALID_PARAMETER, STATUS_NOT_IMPLEMENTED,
-    STATUS_OBJECT_NAME_NOT_FOUND, STATUS_PORT_NOT_SET, THREAD_ID,
+    ERROR_BAD_LENGTH, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER,
+    ERROR_MOD_NOT_FOUND, ERROR_NOACCESS, ERROR_NOT_ENOUGH_MEMORY, MEM_COMMIT, MEM_FREE, MEM_IMAGE,
+    MEM_MAPPED, MEM_PRIVATE, PROCESS_ID, STATUS_ACCESS_DENIED, STATUS_ACCESS_VIOLATION,
+    STATUS_BUFFER_TOO_SMALL, STATUS_DATATYPE_MISALIGNMENT, STATUS_INFO_LENGTH_MISMATCH,
+    STATUS_INVALID_ADDRESS, STATUS_INVALID_HANDLE, STATUS_INVALID_PARAMETER,
+    STATUS_NOT_IMPLEMENTED, STATUS_OBJECT_NAME_NOT_FOUND, STATUS_PORT_NOT_SET, THREAD_ID,
 };
 use crate::windows::files::Handle;
 use crate::windows::memory::VirtualMemory;
 use crate::windows::{
-    self, basename, handler_key, normalize_module_name, round_down, round_up, system32_path,
-    ExportKey, NTDLL, PAGE_SIZE, REGION_ALIGNMENT,
+    self, basename, normalize_module_name, round_down, round_up, system32_path, ExportKey, NTDLL,
+    PAGE_SIZE, REGION_ALIGNMENT,
 };
 
 pub const FIRM_PROVIDER: u64 = 0x4649_524D;
@@ -148,76 +144,31 @@ fn loaded_module(uc: &Engine, requested: &str) -> Option<u64> {
         .min();
 }
 
-fn module_handle(uc: &mut Engine, name: u64, wide: bool) -> Result<Reply> {
+/// `GetModuleHandle` and, with `load`, `LoadLibrary`. Catalog modules are
+/// mapped on first load; dlls next to the input are mapped on either call, as
+/// the loader would have mapped them for the input already.
+fn module_handle(uc: &mut Engine, name: u64, wide: bool, load: bool) -> Result<Reply> {
     if name == 0 {
+        if load {
+            return set_error(uc, ERROR_INVALID_PARAMETER, 0);
+        }
         let arch = uc.data().arch;
         let image_base = read_ptr(uc, arch, arch.peb_base + 2 * arch.ptr)?;
         return Reply::value(image_base, to_object(json!({ "requested_module": null })));
     }
     let requested = requested_module(uc, name, wide)?;
-    let details = to_object(json!({ "requested_module": requested }));
+    let mut details = to_object(json!({ "requested_module": requested }));
+    if loaded_module(uc, &requested).is_none()
+        && (load || uc.data().catalog.is_local_module(&requested))
+    {
+        load_emu_module(uc, &requested)?;
+        let loaded = loaded_module(uc, &requested).is_some();
+        details.insert("loaded".to_string(), loaded.into());
+    }
     let Some(base) = loaded_module(uc, &requested) else {
         uc.data_mut().process.last_error = ERROR_MOD_NOT_FOUND;
         return Reply::value(0, details);
     };
-    return Reply::value(base, details);
-}
-
-fn next_module_base(uc: &Engine) -> u64 {
-    let arch = uc.data().arch;
-    let used: HashSet<u64> = uc.data().process.module_bases.values().copied().collect();
-    return (0..)
-        .map(|index| arch.emu_module_base + index * arch.emu_module_stride)
-        .find(|base| !used.contains(base) && !is_mapped(uc, *base))
-        .unwrap_or(arch.emu_module_base);
-}
-
-fn map_library(uc: &mut Engine, requested: &str) -> Result<u64> {
-    let catalog = Rc::clone(&uc.data().catalog);
-    let base = next_module_base(uc);
-    let modules = windows::load_emu_module(uc, &catalog, requested, base)?;
-    let tracer = uc.data_mut();
-    for (target, key) in modules.target_labels {
-        let handler = match &key.1 {
-            Symbol::Name(name) => api::handler(&tracer.platform, &handler_key(name)),
-            Symbol::Ordinal(_) => None,
-        };
-        tracer
-            .imports
-            .targets
-            .insert(target, Rc::new(ImportTarget { key, handler }));
-    }
-    let process = &mut tracer.process;
-    let unwind_ex = ExportKey::Name("rtlunwindex".to_string());
-    process.known.rtl_unwind_ex.extend(
-        modules
-            .export_lookup
-            .iter()
-            .filter(|((_, key), _)| *key == unwind_ex)
-            .map(|(_, address)| *address),
-    );
-    process.export_lookup.extend(modules.export_lookup);
-    process.module_paths.insert(base, system32_path(requested));
-    process.module_bases.insert(requested.to_string(), base);
-    return Ok(base);
-}
-
-fn load_library(uc: &mut Engine, name: u64, wide: bool) -> Result<Reply> {
-    if name == 0 {
-        return set_error(uc, ERROR_INVALID_PARAMETER, 0);
-    }
-    let requested = requested_module(uc, name, wide)?;
-    let mut details = to_object(json!({ "requested_module": requested }));
-    if let Some(base) = loaded_module(uc, &requested) {
-        return Reply::value(base, details);
-    }
-    if uc.data().catalog.exports(&requested).is_err() {
-        details.insert("loaded".to_string(), false.into());
-        uc.data_mut().process.last_error = ERROR_MOD_NOT_FOUND;
-        return Reply::value(0, details);
-    }
-    let base = map_library(uc, &requested)?;
-    details.insert("loaded".to_string(), true.into());
     return Reply::value(base, details);
 }
 
@@ -836,6 +787,15 @@ pub fn nt_query_virtual_memory(uc: &mut Engine, call: &Call, args: Arguments) ->
     return Reply::value(result, details);
 }
 
+pub fn virtual_query(uc: &mut Engine, call: &Call, args: Arguments) -> Result<Reply> {
+    let [address, output, length, _] = *args;
+    return match query_basic_information(uc, call, [address, output, length, 0])? {
+        0 => Reply::status(call.arch.nt.memory_basic_information_size),
+        STATUS_INFO_LENGTH_MISMATCH => set_error(uc, ERROR_BAD_LENGTH, 0),
+        _ => set_error(uc, ERROR_INVALID_PARAMETER, 0),
+    };
+}
+
 pub fn nt_set_information_thread(uc: &mut Engine, call: &Call, args: Arguments) -> Result<Reply> {
     let [handle, _, data, _] = *args;
     let (class, length) = (args.dword(1), args.dword(3));
@@ -1347,6 +1307,19 @@ pub fn is_wow64_process(uc: &mut Engine, call: &Call, args: Arguments) -> Result
     return Reply::status(1);
 }
 
+pub fn check_remote_debugger_present(
+    uc: &mut Engine,
+    call: &Call,
+    args: Arguments,
+) -> Result<Reply> {
+    let [process, output, ..] = *args;
+    if process != call.current_process() {
+        return set_error(uc, ERROR_INVALID_HANDLE, 0);
+    }
+    write_u32_if_set(uc, output, 0)?;
+    return Reply::status(1);
+}
+
 pub fn get_process_affinity_mask(uc: &mut Engine, call: &Call, args: Arguments) -> Result<Reply> {
     let [process, process_mask, system_mask, _] = *args;
     if process != call.current_process() {
@@ -1427,12 +1400,12 @@ pub fn handler(symbol: &str) -> Option<Handler> {
         "getversionexa" => entry(|uc, _, args| version_info(uc, args[0], true, false), 1),
         "getversionexw" => entry(|uc, _, args| version_info(uc, args[0], false, false), 1),
         "rtlgetversion" => entry(|uc, _, args| version_info(uc, args[0], false, true), 1),
-        "getmodulehandlea" => entry(|uc, _, args| module_handle(uc, args[0], false), 1),
-        "getmodulehandlew" => entry(|uc, _, args| module_handle(uc, args[0], true), 1),
-        "loadlibrarya" => entry(|uc, _, args| load_library(uc, args[0], false), 1),
-        "loadlibraryw" => entry(|uc, _, args| load_library(uc, args[0], true), 1),
-        "loadlibraryexa" => entry(|uc, _, args| load_library(uc, args[0], false), 3),
-        "loadlibraryexw" => entry(|uc, _, args| load_library(uc, args[0], true), 3),
+        "getmodulehandlea" => entry(|uc, _, args| module_handle(uc, args[0], false, false), 1),
+        "loadlibrarya" => entry(|uc, _, args| module_handle(uc, args[0], false, true), 1),
+        "loadlibraryexa" => entry(|uc, _, args| module_handle(uc, args[0], false, true), 3),
+        "getmodulehandlew" => entry(|uc, _, args| module_handle(uc, args[0], true, false), 1),
+        "loadlibraryw" => entry(|uc, _, args| module_handle(uc, args[0], true, true), 1),
+        "loadlibraryexw" => entry(|uc, _, args| module_handle(uc, args[0], true, true), 3),
         "getmodulefilenamew" => entry(get_module_filename_w, 3),
         "getprocaddress" => entry(get_proc_address, 2),
         "getprocessheap" => entry(|_, call, _| Reply::status(call.arch.emu_heap_base), 0),
@@ -1446,6 +1419,7 @@ pub fn handler(symbol: &str) -> Option<Handler> {
         "closehandle" => entry(close_handle, 1),
         "virtualalloc" => entry(virtual_alloc, 4),
         "virtualprotect" => entry(virtual_protect, 4),
+        "virtualquery" => entry(virtual_query, 3),
         "ntprotectvirtualmemory" => entry(nt_protect_virtual_memory, 5),
         "ntsetinformationprocess" => entry(nt_set_information_process, 4),
         "ntqueryinformationprocess" => entry(nt_query_information_process, 5),
@@ -1488,6 +1462,7 @@ pub fn handler(symbol: &str) -> Option<Handler> {
         "setlasterror" => entry(set_last_error, 1),
         "getlasterror" => entry(|uc, _, _| Reply::status(uc.data().process.last_error), 0),
         "isdebuggerpresent" => entry(return_zero, 0),
+        "checkremotedebuggerpresent" => entry(check_remote_debugger_present, 2),
         _ => None,
     };
 }
