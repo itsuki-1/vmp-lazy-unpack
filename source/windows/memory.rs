@@ -3,11 +3,11 @@ use std::ops::Range;
 
 use x86rc_emu::{Engine, Error, Permission};
 
-use crate::arch::BIT32;
+use crate::arch::Arch;
 use crate::windows::constants::{
     MEM_COMMIT, MEM_DECOMMIT, MEM_MAPPED, MEM_PRIVATE, MEM_RELEASE, MEM_RESERVE, MEM_TOP_DOWN,
-    STATUS_CONFLICTING_ADDRESSES, STATUS_INVALID_PAGE_PROTECTION, STATUS_INVALID_PARAMETER,
-    STATUS_MEMORY_NOT_ALLOCATED, STATUS_NOT_COMMITTED, STATUS_NO_MEMORY,
+    STATUS_ACCESS_VIOLATION, STATUS_CONFLICTING_ADDRESSES, STATUS_INVALID_PAGE_PROTECTION,
+    STATUS_INVALID_PARAMETER, STATUS_MEMORY_NOT_ALLOCATED, STATUS_NOT_COMMITTED, STATUS_NO_MEMORY,
 };
 use crate::windows::{round_down, round_up, PAGE_SIZE, REGION_ALIGNMENT};
 
@@ -17,11 +17,21 @@ const PROTECTION_MASK: u32 = 0x6FF;
 const PAGE_GUARD: u32 = 0x100;
 const SECTION_FLAGS: u32 = 0x600;
 const LOW_ADDRESS_BITS: u64 = 31;
+const HIGH_ALLOCATION_FLOOR: u64 = 1 << 32;
 
 #[derive(Debug)]
 pub enum MemoryError {
     Status(u64),
     Emulator(Error),
+}
+
+impl MemoryError {
+    pub fn status(self) -> u64 {
+        return match self {
+            MemoryError::Status(status) => status,
+            MemoryError::Emulator(_) => STATUS_ACCESS_VIOLATION,
+        };
+    }
 }
 
 impl From<u64> for MemoryError {
@@ -55,11 +65,11 @@ pub struct RegionInfo {
 }
 
 #[derive(Default)]
-pub struct VirtualMemory32 {
+pub struct VirtualMemory {
     allocations: BTreeMap<u64, Allocation>,
 }
 
-impl VirtualMemory32 {
+impl VirtualMemory {
     pub fn permissions(protection: u32) -> Result<Permission, u64> {
         if protection & !PROTECTION_MASK != 0 || protection & PAGE_GUARD != 0 {
             return Err(STATUS_INVALID_PAGE_PROTECTION);
@@ -130,8 +140,23 @@ impl VirtualMemory32 {
         return self.allocations.remove(&base);
     }
 
-    pub fn address_limit(zero_bits: u64) -> u64 {
-        return BIT32.user_top.min(1u64 << (32 - zero_bits));
+    pub fn address_limit(arch: &Arch, zero_bits: u64) -> u64 {
+        if zero_bits == 0 {
+            return arch.user_top;
+        }
+        return arch
+            .user_top
+            .min(1u64 << (32 - zero_bits.min(LOW_ADDRESS_BITS)));
+    }
+
+    /// Lowest address handed out when the caller lets the system choose.
+    /// 64-bit processes get allocations above 4GB, as high-entropy ASLR does,
+    /// which also keeps pointer truncation bugs from going unnoticed.
+    fn allocation_floor(arch: &Arch, limit: u64) -> u64 {
+        if arch.bits == 64 && limit > HIGH_ALLOCATION_FLOOR {
+            return HIGH_ALLOCATION_FLOOR;
+        }
+        return REGION_ALIGNMENT;
     }
 
     pub fn overlaps_mapping<D>(uc: &Engine<D>, base: u64, size: u64) -> bool {
@@ -143,6 +168,7 @@ impl VirtualMemory32 {
 
     pub fn free_address<D>(
         uc: &Engine<D>,
+        arch: &Arch,
         size: u64,
         limit: u64,
         top_down: bool,
@@ -153,7 +179,7 @@ impl VirtualMemory32 {
             .iter()
             .map(|region| (region.begin.min(limit), region.end + 1))
             .chain([(limit, 0)]);
-        let mut cursor = REGION_ALIGNMENT;
+        let mut cursor = VirtualMemory::allocation_floor(arch, limit);
         let mut found = None;
         for (boundary, next) in boundaries {
             let base = if top_down {
@@ -176,16 +202,18 @@ impl VirtualMemory32 {
         return found.ok_or(MemoryError::Status(STATUS_NO_MEMORY));
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn allocate<D>(
         &mut self,
         uc: &mut Engine<D>,
+        arch: &Arch,
         address: u64,
         size: u64,
         zero_bits: u64,
         flags: u32,
         protection: u32,
     ) -> Result<(u64, u64), MemoryError> {
-        let permissions = VirtualMemory32::permissions(protection)?;
+        let permissions = VirtualMemory::permissions(protection)?;
         if size == 0
             || flags & !ALLOCATION_TYPES != 0
             || flags & (MEM_COMMIT | MEM_RESERVE) == 0
@@ -193,10 +221,10 @@ impl VirtualMemory32 {
         {
             return Err(MemoryError::Status(STATUS_INVALID_PARAMETER));
         }
-        let limit = VirtualMemory32::address_limit(zero_bits);
+        let limit = VirtualMemory::address_limit(arch, zero_bits);
         if address != 0 && flags & MEM_RESERVE == 0 {
             let (base, item) = self.locate(address, STATUS_CONFLICTING_ADDRESSES)?;
-            let (start, pages) = VirtualMemory32::span(base, item, address, size)?;
+            let (start, pages) = VirtualMemory::span(base, item, address, size)?;
             for index in pages.clone() {
                 if item.pages[index] == 0 {
                     uc.mem_protect(base + index as u64 * PAGE_SIZE, PAGE_SIZE, permissions)?;
@@ -214,12 +242,12 @@ impl VirtualMemory32 {
             if base < REGION_ALIGNMENT || base.saturating_add(size) > limit {
                 return Err(MemoryError::Status(STATUS_NO_MEMORY));
             }
-            if VirtualMemory32::overlaps_mapping(uc, base, size) {
+            if VirtualMemory::overlaps_mapping(uc, base, size) {
                 return Err(MemoryError::Status(STATUS_CONFLICTING_ADDRESSES));
             }
             base
         } else {
-            VirtualMemory32::free_address(uc, size, limit, flags & MEM_TOP_DOWN != 0)?
+            VirtualMemory::free_address(uc, arch, size, limit, flags & MEM_TOP_DOWN != 0)?
         };
         let (initial_permissions, initial_protection) = if flags & MEM_COMMIT != 0 {
             (permissions, protection)
@@ -260,7 +288,7 @@ impl VirtualMemory32 {
         if flags != MEM_DECOMMIT || (size == 0 && address != base) {
             return Err(MemoryError::Status(STATUS_INVALID_PARAMETER));
         }
-        let (start, pages) = VirtualMemory32::span(base, item, address, size)?;
+        let (start, pages) = VirtualMemory::span(base, item, address, size)?;
         let length = pages.len() as u64 * PAGE_SIZE;
         uc.mem_protect(start, length, Permission::NONE)?;
         let zeroes = [0u8; PAGE_SIZE as usize];
@@ -278,20 +306,20 @@ impl VirtualMemory32 {
         size: u64,
         protection: u32,
     ) -> Result<(u64, u64, u32), MemoryError> {
-        let permissions = VirtualMemory32::permissions(protection)?;
+        let permissions = VirtualMemory::permissions(protection)?;
         let (base, item) = self.locate(address, STATUS_INVALID_PARAMETER)?;
         if size == 0 {
             return Err(MemoryError::Status(STATUS_INVALID_PARAMETER));
         }
         let mut protection = protection;
         if let Some(section_protection) = item.section_protection {
-            let allowed = VirtualMemory32::permissions(section_protection)?;
+            let allowed = VirtualMemory::permissions(section_protection)?;
             if !allowed.contains(permissions) {
                 return Err(MemoryError::Status(STATUS_INVALID_PAGE_PROTECTION));
             }
             protection |= item.protection & SECTION_FLAGS;
         }
-        let (start, pages) = VirtualMemory32::span(base, item, address, size)?;
+        let (start, pages) = VirtualMemory::span(base, item, address, size)?;
         if item.pages[pages.clone()].contains(&0) {
             return Err(MemoryError::Status(STATUS_NOT_COMMITTED));
         }

@@ -253,6 +253,32 @@ impl Pe {
         return Ok(pe);
     }
 
+    /// Builds a `Pe` from an image read out of memory after a loader mapped
+    /// it. Section data is located at its virtual address and the header
+    /// records `image_base`, the address the image was mapped and relocated
+    /// at. Sections without raw data keep a raw size of zero so packed
+    /// sections are still recognised.
+    pub fn from_memory_image(mut image: Vec<u8>, image_base: u64) -> Result<Pe> {
+        let length = image.len() as u64;
+        let mut headers = headers_mut(&mut image)?;
+        for section in headers.sections.iter_mut() {
+            let raw_size = u64::from(section.size_of_raw_data.get(LE));
+            if raw_size == 0 {
+                continue;
+            }
+            let address = u64::from(section.virtual_address.get(LE));
+            section.pointer_to_raw_data.set(LE, word(address)?);
+            section
+                .size_of_raw_data
+                .set(LE, word(raw_size.min(length.saturating_sub(address)))?);
+        }
+        match &mut headers.optional {
+            OptionalHeaderMut::Bit32(optional) => optional.image_base.set(LE, word(image_base)?),
+            OptionalHeaderMut::Bit64(optional) => optional.image_base.set(LE, image_base),
+        }
+        return Pe::parse(image);
+    }
+
     fn load_with<H: ImageNtHeaders>(data: Rc<Vec<u8>>) -> Result<Pe> {
         let (nt, directories, sections) = tables::<H>(&data)?;
         let file = nt.file_header();

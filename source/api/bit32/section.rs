@@ -8,7 +8,6 @@ use crate::guest::read_u64_if_set;
 use crate::report::{to_object, Object};
 use crate::tracer::bit32::state;
 use crate::tracer::Engine;
-use crate::windows::bit32::memory::{MemoryError, VirtualMemory32};
 use crate::windows::constants::{
     MEM_TOP_DOWN, STATUS_ACCESS_VIOLATION, STATUS_CONFLICTING_ADDRESSES, STATUS_INVALID_HANDLE,
     STATUS_INVALID_PAGE_PROTECTION, STATUS_INVALID_PARAMETER, STATUS_INVALID_VIEW_SIZE,
@@ -16,6 +15,7 @@ use crate::windows::constants::{
     STATUS_NO_MEMORY, STATUS_SECTION_PROTECTION, STATUS_SECTION_TOO_BIG,
 };
 use crate::windows::files::{Handle, View, PAGEFILE_SECTION_NAME, VIEW_LIMIT};
+use crate::windows::memory::{MemoryError, VirtualMemory};
 use crate::windows::{round_up, PAGE_SIZE, REGION_ALIGNMENT};
 
 type Pagefile = (SharedMemory, u64, u32, u32);
@@ -35,7 +35,7 @@ pub fn create_pagefile_section(
     if object_attributes != 0 && call.object_name_pointer(uc, object_attributes)? != 0 {
         return Ok(Err(ApiResult::Unsupported));
     }
-    match VirtualMemory32::permissions(protection as u32) {
+    match VirtualMemory::permissions(protection as u32) {
         Ok(permissions) if permissions != Permission::NONE => {}
         Ok(_) => return refused(STATUS_INVALID_PAGE_PROTECTION),
         Err(status) => return refused(status),
@@ -123,8 +123,8 @@ fn map_pagefile(
     if flags & !u64::from(MEM_TOP_DOWN) != 0 {
         return Ok(None);
     }
-    let permissions = VirtualMemory32::permissions(protection as u32)?;
-    if !VirtualMemory32::permissions(record_protection)?.contains(permissions) {
+    let permissions = VirtualMemory::permissions(protection as u32)?;
+    if !VirtualMemory::permissions(record_protection)?.contains(permissions) {
         return Ok(Some(STATUS_SECTION_PROTECTION));
     }
     if (address | offset) & (REGION_ALIGNMENT - 1) != 0 {
@@ -144,12 +144,17 @@ fn map_pagefile(
     if uc.data().process.files.view_total_size() + size > VIEW_LIMIT {
         return Ok(Some(STATUS_NO_MEMORY));
     }
-    let limit = VirtualMemory32::address_limit(zero_bits);
+    let limit = VirtualMemory::address_limit(call.arch, zero_bits);
     if address == 0 {
-        address =
-            VirtualMemory32::free_address(uc, size, limit, flags & u64::from(MEM_TOP_DOWN) != 0)?;
+        address = VirtualMemory::free_address(
+            uc,
+            call.arch,
+            size,
+            limit,
+            flags & u64::from(MEM_TOP_DOWN) != 0,
+        )?;
     }
-    let overlaps = VirtualMemory32::overlaps_mapping(uc, address, size);
+    let overlaps = VirtualMemory::overlaps_mapping(uc, address, size);
     if address < REGION_ALIGNMENT || address + size > limit || overlaps {
         return Ok(Some(STATUS_CONFLICTING_ADDRESSES));
     }

@@ -9,15 +9,15 @@ use crate::guest;
 use crate::report::{EventKind, Object};
 use crate::tracer::traps::handle_syscall;
 use crate::tracer::{fail, read_register, stop, Engine, Platform, Tracer};
-use crate::windows::bit32::memory::VirtualMemory32;
 use crate::windows::bit32::wow64::{FAST_CALL, FAST_RETURN, WOW64_CALL};
+use crate::windows::memory::VirtualMemory;
 use crate::x86::WOW64_CODE_SELECTOR;
 
 #[derive(Default)]
 pub struct State {
     pub wow64: bool,
-    pub virtual_memory: VirtualMemory32,
-    pub section_memory: VirtualMemory32,
+    pub virtual_memory: VirtualMemory,
+    pub section_memory: VirtualMemory,
     pub pagefile_views: HashMap<u64, SharedMemory>,
     pub trap_flag: trap_flag::TrapFlag,
 }

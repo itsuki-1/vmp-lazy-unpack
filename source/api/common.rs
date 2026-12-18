@@ -1,10 +1,12 @@
-use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::rc::Rc;
+
+use serde_json::{json, Value};
 use x86rc_emu::Permission;
 
 use crate::api::{
-    bit32, entry, file, finish_query, writable_range, write_region, ApiResult, Arguments, Call,
-    Handler, Query, Reply, ReturnLength, Target,
+    self, bit32, entry, file, finish_query, writable_range, write_region, ApiResult, Arguments,
+    Call, Handler, Query, Reply, ReturnLength, Target,
 };
 use crate::binary;
 use crate::error::{error, Result};
@@ -15,21 +17,20 @@ use crate::guest::{
 };
 use crate::imports::{ImportTarget, Symbol};
 use crate::report::{hex, to_object, Object};
-use crate::tracer::{heap_allocate, try_heap_allocate, Engine, Platform, Process};
-use crate::windows::bit32::memory::VirtualMemory32;
+use crate::tracer::{heap_allocate, is_mapped, try_heap_allocate, Engine, Platform, Process};
 use crate::windows::constants::{
-    ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_ADDRESS, ERROR_INVALID_HANDLE,
-    ERROR_INVALID_PARAMETER, ERROR_MOD_NOT_FOUND, ERROR_NOACCESS, ERROR_NOT_ENOUGH_MEMORY,
-    MEM_COMMIT, MEM_FREE, MEM_IMAGE, MEM_MAPPED, MEM_PRIVATE, PROCESS_ID, STATUS_ACCESS_DENIED,
-    STATUS_ACCESS_VIOLATION, STATUS_BUFFER_TOO_SMALL, STATUS_DATATYPE_MISALIGNMENT,
-    STATUS_INFO_LENGTH_MISMATCH, STATUS_INVALID_ADDRESS, STATUS_INVALID_HANDLE,
-    STATUS_INVALID_PARAMETER, STATUS_NOT_IMPLEMENTED, STATUS_OBJECT_NAME_NOT_FOUND,
-    STATUS_PORT_NOT_SET, THREAD_ID,
+    ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_MOD_NOT_FOUND,
+    ERROR_NOACCESS, ERROR_NOT_ENOUGH_MEMORY, MEM_COMMIT, MEM_FREE, MEM_IMAGE, MEM_MAPPED,
+    MEM_PRIVATE, PROCESS_ID, STATUS_ACCESS_DENIED, STATUS_ACCESS_VIOLATION, STATUS_BUFFER_TOO_SMALL,
+    STATUS_DATATYPE_MISALIGNMENT, STATUS_INFO_LENGTH_MISMATCH, STATUS_INVALID_ADDRESS,
+    STATUS_INVALID_HANDLE, STATUS_INVALID_PARAMETER, STATUS_NOT_IMPLEMENTED,
+    STATUS_OBJECT_NAME_NOT_FOUND, STATUS_PORT_NOT_SET, THREAD_ID,
 };
 use crate::windows::files::Handle;
+use crate::windows::memory::VirtualMemory;
 use crate::windows::{
-    basename, handler_key, map_emu_module, normalize_module_name, round_down, round_up,
-    system32_path, ExportKey, NTDLL, PAGE_SIZE, REGION_ALIGNMENT,
+    self, basename, handler_key, normalize_module_name, round_down, round_up, system32_path,
+    ExportKey, NTDLL, PAGE_SIZE, REGION_ALIGNMENT,
 };
 
 pub const FIRM_PROVIDER: u64 = 0x4649_524D;
@@ -125,21 +126,60 @@ fn version_info(uc: &mut Engine, address: u64, ansi: bool, rtl: bool) -> Result<
     return Reply::status(if rtl { 0 } else { 1 });
 }
 
-fn load_module(uc: &mut Engine, requested: &str) -> Result<u64> {
-    if let Some(base) = uc.data().process.module_bases.get(requested) {
-        return Ok(*base);
-    }
-    let (arch, module_count) = {
-        let tracer = uc.data();
-        (tracer.arch, tracer.process.module_bases.len() as u64)
+fn requested_module(uc: &Engine, name: u64, wide: bool) -> Result<String> {
+    let text = if wide {
+        read_utf16(uc, name)?
+    } else {
+        read_ascii(uc, name)?
     };
-    let module_base = arch.emu_module_base + module_count * arch.emu_module_stride;
+    return Ok(normalize_module_name(&text));
+}
+
+fn loaded_module(uc: &Engine, requested: &str) -> Option<u64> {
+    let process = &uc.data().process;
+    if let Some(base) = process.module_bases.get(requested) {
+        return Some(*base);
+    }
+    return process
+        .module_paths
+        .iter()
+        .filter(|(base, path)| **base != 0 && normalize_module_name(path) == requested)
+        .map(|(base, _)| *base)
+        .min();
+}
+
+fn module_handle(uc: &mut Engine, name: u64, wide: bool) -> Result<Reply> {
+    if name == 0 {
+        let arch = uc.data().arch;
+        let image_base = read_ptr(uc, arch, arch.peb_base + 2 * arch.ptr)?;
+        return Reply::value(image_base, to_object(json!({ "requested_module": null })));
+    }
+    let requested = requested_module(uc, name, wide)?;
+    let details = to_object(json!({ "requested_module": requested }));
+    let Some(base) = loaded_module(uc, &requested) else {
+        uc.data_mut().process.last_error = ERROR_MOD_NOT_FOUND;
+        return Reply::value(0, details);
+    };
+    return Reply::value(base, details);
+}
+
+fn next_module_base(uc: &Engine) -> u64 {
+    let arch = uc.data().arch;
+    let used: HashSet<u64> = uc.data().process.module_bases.values().copied().collect();
+    return (0..)
+        .map(|index| arch.emu_module_base + index * arch.emu_module_stride)
+        .find(|base| !used.contains(base) && !is_mapped(uc, *base))
+        .unwrap_or(arch.emu_module_base);
+}
+
+fn map_library(uc: &mut Engine, requested: &str) -> Result<u64> {
     let catalog = Rc::clone(&uc.data().catalog);
-    let modules = map_emu_module(uc, &catalog, requested, module_base)?;
+    let base = next_module_base(uc);
+    let modules = windows::load_emu_module(uc, &catalog, requested, base)?;
     let tracer = uc.data_mut();
     for (target, key) in modules.target_labels {
         let handler = match &key.1 {
-            Symbol::Name(name) => crate::api::handler(&tracer.platform, &handler_key(name)),
+            Symbol::Name(name) => api::handler(&tracer.platform, &handler_key(name)),
             Symbol::Ordinal(_) => None,
         };
         tracer
@@ -147,50 +187,38 @@ fn load_module(uc: &mut Engine, requested: &str) -> Result<u64> {
             .targets
             .insert(target, Rc::new(ImportTarget { key, handler }));
     }
-    tracer.process.export_lookup.extend(modules.export_lookup);
-    tracer
-        .process
-        .module_bases
-        .insert(requested.to_string(), module_base);
-    tracer
-        .process
-        .module_paths
-        .insert(module_base, system32_path(requested));
-    return Ok(module_base);
+    let process = &mut tracer.process;
+    let unwind_ex = ExportKey::Name("rtlunwindex".to_string());
+    process.known.rtl_unwind_ex.extend(
+        modules
+            .export_lookup
+            .iter()
+            .filter(|((_, key), _)| *key == unwind_ex)
+            .map(|(_, address)| *address),
+    );
+    process.export_lookup.extend(modules.export_lookup);
+    process.module_paths.insert(base, system32_path(requested));
+    process.module_bases.insert(requested.to_string(), base);
+    return Ok(base);
 }
 
-fn module_handle(uc: &mut Engine, name: u64, wide: bool, load: bool) -> Result<Reply> {
+fn load_library(uc: &mut Engine, name: u64, wide: bool) -> Result<Reply> {
     if name == 0 {
-        if load {
-            return set_error(uc, ERROR_INVALID_PARAMETER, 0);
-        }
-        let arch = uc.data().arch;
-        let result = read_ptr(uc, arch, arch.peb_base + 2 * arch.ptr)?;
-        return Reply::value(result, to_object(json!({ "requested_module": null })));
+        return set_error(uc, ERROR_INVALID_PARAMETER, 0);
     }
-    let text = if wide {
-        read_utf16(uc, name)?
-    } else {
-        read_ascii(uc, name)?
-    };
-    let requested = normalize_module_name(&text);
-    let result = if load {
-        match load_module(uc, &requested) {
-            Ok(base) => base,
-            Err(_) => {
-                uc.data_mut().process.last_error = ERROR_MOD_NOT_FOUND;
-                0
-            }
-        }
-    } else {
-        uc.data()
-            .process
-            .module_bases
-            .get(&requested)
-            .copied()
-            .unwrap_or(0)
-    };
-    return Reply::value(result, to_object(json!({ "requested_module": requested })));
+    let requested = requested_module(uc, name, wide)?;
+    let mut details = to_object(json!({ "requested_module": requested }));
+    if let Some(base) = loaded_module(uc, &requested) {
+        return Reply::value(base, details);
+    }
+    if uc.data().catalog.exports(&requested).is_err() {
+        details.insert("loaded".to_string(), false.into());
+        uc.data_mut().process.last_error = ERROR_MOD_NOT_FOUND;
+        return Reply::value(0, details);
+    }
+    let base = map_library(uc, &requested)?;
+    details.insert("loaded".to_string(), true.into());
+    return Reply::value(base, details);
 }
 
 pub fn get_module_filename_w(uc: &mut Engine, _call: &Call, args: Arguments) -> Result<Reply> {
@@ -271,107 +299,6 @@ fn allocate(uc: &mut Engine, size: u64) -> Result<Reply> {
     return Reply::value(result, to_object(json!({ "allocation_size": size })));
 }
 
-fn free_region(uc: &Engine, size: u64) -> Option<u64> {
-    let arch = uc.data().arch;
-    let mut cursor = if arch.bits == 64 {
-        1u64 << 32
-    } else {
-        REGION_ALIGNMENT
-    };
-    let mut regions = uc.mem_regions();
-    regions.sort_unstable_by_key(|region| region.begin);
-    for region in regions {
-        let base = round_up(cursor, REGION_ALIGNMENT);
-        if base
-            .checked_add(size)
-            .is_some_and(|end| end <= region.begin.min(arch.user_top))
-        {
-            return Some(base);
-        }
-        cursor = cursor.max(region.end.saturating_add(1));
-    }
-    let base = round_up(cursor, REGION_ALIGNMENT);
-    return base
-        .checked_add(size)
-        .filter(|end| *end <= arch.user_top)
-        .map(|_| base);
-}
-
-pub fn virtual_alloc(uc: &mut Engine, _call: &Call, args: Arguments) -> Result<Reply> {
-    let [address, size, _, _] = *args;
-    let mut details = to_object(json!({
-        "requested_base": address,
-        "allocation_size": size,
-        "allocation_type": args.dword(2),
-    }));
-    if size == 0 {
-        return set_error(uc, ERROR_INVALID_PARAMETER, 0);
-    }
-
-    let existing = uc
-        .data()
-        .process
-        .virtual_allocations
-        .iter()
-        .find(|(&base, &allocated)| base <= address && base.saturating_add(allocated) > address)
-        .map(|(&base, &allocated)| (base, allocated));
-    if let Some((base, allocated)) = existing {
-        let fits = address
-            .checked_add(size)
-            .is_some_and(|end| end <= base + allocated);
-        if !fits {
-            return set_error(uc, ERROR_INVALID_ADDRESS, 0);
-        }
-        return Reply::value(round_down(address, PAGE_SIZE), details);
-    }
-
-    let (base, mapped_size) = if address != 0 {
-        let base = round_down(address, REGION_ALIGNMENT);
-        let Some(requested_end) = address.checked_add(size) else {
-            return set_error(uc, ERROR_INVALID_ADDRESS, 0);
-        };
-        let Some(rounded_end) = requested_end
-            .checked_add(PAGE_SIZE - 1)
-            .map(|end| round_down(end, PAGE_SIZE))
-        else {
-            return set_error(uc, ERROR_INVALID_ADDRESS, 0);
-        };
-        let Some(mapped_size) = rounded_end.checked_sub(base) else {
-            return set_error(uc, ERROR_INVALID_ADDRESS, 0);
-        };
-        let end = base + mapped_size;
-        let collision = uc
-            .mem_regions()
-            .iter()
-            .any(|region| base <= region.end && region.begin < end);
-        if collision {
-            return set_error(uc, ERROR_INVALID_ADDRESS, 0);
-        }
-        (base, mapped_size)
-    } else {
-        let Some(mapped_size) = size
-            .checked_add(PAGE_SIZE - 1)
-            .map(|size| round_down(size, PAGE_SIZE))
-        else {
-            return set_error(uc, ERROR_NOT_ENOUGH_MEMORY, 0);
-        };
-        let Some(base) = free_region(uc, mapped_size) else {
-            return set_error(uc, ERROR_NOT_ENOUGH_MEMORY, 0);
-        };
-        (base, mapped_size)
-    };
-
-    if uc.mem_map(base, mapped_size, Permission::ALL).is_err() {
-        return set_error(uc, ERROR_NOT_ENOUGH_MEMORY, 0);
-    }
-    uc.data_mut()
-        .process
-        .virtual_allocations
-        .insert(base, mapped_size);
-    details.insert("base_address".to_string(), base.into());
-    return Reply::value(base, details);
-}
-
 pub fn heap_size(uc: &mut Engine, call: &Call, args: Arguments) -> Result<Reply> {
     return Reply::status(
         uc.data()
@@ -383,12 +310,155 @@ pub fn heap_size(uc: &mut Engine, call: &Call, args: Arguments) -> Result<Reply>
     );
 }
 
-pub fn virtual_protect(uc: &mut Engine, _call: &Call, args: Arguments) -> Result<Reply> {
-    write_u32_if_set(uc, args[3], 0x40)?;
-    return Reply::status(1);
+/// Runs `operation` on the 64-bit virtual memory manager. Allocations that
+/// are not served from the synthetic heap live here, so large or placed
+/// requests (a manually mapped image, an unpacked payload) get real regions.
+fn with_virtual_memory<T>(
+    uc: &mut Engine,
+    operation: impl FnOnce(&mut VirtualMemory, &mut Engine) -> T,
+) -> Option<T> {
+    let Platform::Bit64(state) = &mut uc.data_mut().platform else {
+        return None;
+    };
+    let mut memory = std::mem::take(&mut state.virtual_memory);
+    let result = operation(&mut memory, uc);
+    if let Platform::Bit64(state) = &mut uc.data_mut().platform {
+        state.virtual_memory = memory;
+    }
+    return Some(result);
 }
 
-pub fn nt_protect_virtual_memory(uc: &mut Engine, call: &Call, _: Arguments) -> Result<Reply> {
+fn is_managed(uc: &mut Engine, address: u64) -> bool {
+    return with_virtual_memory(uc, |memory, _| memory.allocation(address).is_some())
+        .unwrap_or(false);
+}
+
+fn in_heap_block(uc: &Engine, address: u64) -> bool {
+    return address != 0
+        && uc
+            .data()
+            .process
+            .heap_allocations
+            .iter()
+            .any(|(&base, &size)| base <= address && address < base.saturating_add(size));
+}
+
+/// Protection changes to the traced image are reported but not applied: the
+/// tracer owns its page permissions (packed sections stay non-executable until
+/// their restored code runs), whether the image was mapped at startup or by
+/// the binary itself.
+pub fn protection_applies(uc: &Engine, address: u64) -> bool {
+    return !uc.data().in_module(address);
+}
+
+pub fn virtual_alloc(uc: &mut Engine, call: &Call, args: Arguments) -> Result<Reply> {
+    let [address, size, ..] = *args;
+    let (flags, protection) = (args.dword(2) as u32, args.dword(3) as u32);
+    let mut details = to_object(json!({
+        "requested_base": address,
+        "allocation_size": size,
+        "allocation_type": flags,
+        "protection": protection,
+    }));
+    if address == 0 && size != 0 {
+        if let Some(result) = try_heap_allocate(uc, size)? {
+            details.insert("base_address".to_string(), result.into());
+            return Reply::value(result, details);
+        }
+    }
+    if flags & windows::constants::MEM_RESERVE == 0 && in_heap_block(uc, address) {
+        // Committing part of a reservation served from the synthetic heap,
+        // whose memory is mapped and committed already.
+        details.insert("base_address".to_string(), address.into());
+        return Reply::value(address, details);
+    }
+    let allocated = with_virtual_memory(uc, |memory, uc| {
+        memory.allocate(uc, call.arch, address, size, 0, flags, protection)
+    })
+    .ok_or_else(|| error("virtual memory manager is unavailable"))?;
+    return match allocated {
+        Ok((base, length)) => {
+            details.insert("base_address".to_string(), base.into());
+            details.insert("region_size".to_string(), length.into());
+            Reply::value(base, details)
+        }
+        Err(failure) => {
+            let mut reply = bit32::memory::memory_error(uc, failure)?;
+            reply.details = details;
+            Ok(reply)
+        }
+    };
+}
+
+pub fn virtual_free(uc: &mut Engine, _call: &Call, args: Arguments) -> Result<Reply> {
+    let [address, size, flags, _] = *args;
+    if !is_managed(uc, address) {
+        return Reply::status(1);
+    }
+    let freed = with_virtual_memory(uc, |memory, uc| {
+        memory.free(uc, address, size, flags as u32)
+    });
+    return match freed {
+        Some(Err(failure)) => bit32::memory::memory_error(uc, failure),
+        _ => Reply::status(1),
+    };
+}
+
+pub fn virtual_protect(uc: &mut Engine, _call: &Call, args: Arguments) -> Result<Reply> {
+    let [address, size, protection, old_pointer] = *args;
+    if !is_managed(uc, address) || !protection_applies(uc, address) {
+        write_u32_if_set(uc, old_pointer, 0x40)?;
+        return Reply::status(1);
+    }
+    let changed = with_virtual_memory(uc, |memory, uc| {
+        memory.protect(uc, address, size, protection as u32)
+    });
+    return match changed {
+        Some(Ok((_, _, old))) => {
+            write_u32_if_set(uc, old_pointer, old.into())?;
+            Reply::status(1)
+        }
+        Some(Err(failure)) => bit32::memory::memory_error(uc, failure),
+        None => Reply::status(1),
+    };
+}
+
+fn nt_protect_managed(uc: &mut Engine, call: &Call, args: Arguments) -> Result<Option<u64>> {
+    let [process, base_pointer, size_pointer, protection] = *args;
+    if process != call.current_process()
+        || !writable_range(uc, base_pointer, call.arch.ptr)
+        || !writable_range(uc, size_pointer, call.arch.ptr)
+    {
+        return Ok(None);
+    }
+    let address = read_ptr(uc, call.arch, base_pointer)?;
+    if !is_managed(uc, address) || !protection_applies(uc, address) {
+        return Ok(None);
+    }
+    let size = read_ptr(uc, call.arch, size_pointer)?;
+    let old_pointer = call.stack_slot(uc, 4)?;
+    let changed = with_virtual_memory(uc, |memory, uc| {
+        memory.protect(uc, address, size, protection as u32)
+    });
+    let Some(changed) = changed else {
+        return Ok(None);
+    };
+    return match changed {
+        Ok((start, length, old)) => {
+            write_u32_if_set(uc, old_pointer, old.into())?;
+            write_region(uc, call, (base_pointer, size_pointer), (start, length))?;
+            Ok(Some(0))
+        }
+        Err(failure) => Ok(Some(failure.status())),
+    };
+}
+
+pub fn nt_protect_virtual_memory(uc: &mut Engine, call: &Call, args: Arguments) -> Result<Reply> {
+    if call.arch.bits == 64 {
+        if let Some(status) = nt_protect_managed(uc, call, args)? {
+            return Reply::status(status);
+        }
+    }
     let written = call
         .stack_slot(uc, 4)
         .and_then(|old| write_u32_if_set(uc, old, 0x20));
@@ -621,14 +691,10 @@ fn region_basic_information(uc: &Engine, call: &Call, page: u64) -> Result<Vec<u
             .filter(|begin| *begin > page)
             .min()
             .unwrap_or(call.arch.user_top);
-        return Ok(basic_information_bytes(
-            call,
-            [page, 0, end - page],
-            [0, MEM_FREE, 0, 0],
-        ));
+        return Ok(basic_information_bytes(call, [page, 0, end - page], [0, MEM_FREE, 0, 0]));
     };
     let mut allocation = region.begin;
-    let mut protection = VirtualMemory32::protection_of(region.permission.bits());
+    let mut protection = VirtualMemory::protection_of(region.permission.bits());
     let mut kind = MEM_PRIVATE;
     if call.arch.emu_heap_base <= page && page < call.arch.emu_heap_base + call.arch.emu_heap_size {
         allocation = call.arch.emu_heap_base;
@@ -661,14 +727,16 @@ fn basic_information(uc: &Engine, call: &Call, address: u64) -> Result<Option<Ve
     if address >= uc.data().arch.user_top {
         return Ok(None);
     }
-    if let Platform::Bit32(state) = &uc.data().platform {
-        if let Some(info) = bit32::memory::manager(state, address).query(address) {
-            return Ok(Some(basic_information_bytes(
-                call,
-                [info.base_address, info.allocation_base, info.region_size],
-                [info.allocation_protect, info.state, info.protect, info.kind],
-            )));
-        }
+    let managed = match &uc.data().platform {
+        Platform::Bit32(state) => bit32::memory::manager(state, address).query(address),
+        Platform::Bit64(state) => state.virtual_memory.query(address),
+    };
+    if let Some(info) = managed {
+        return Ok(Some(basic_information_bytes(
+            call,
+            [info.base_address, info.allocation_base, info.region_size],
+            [info.allocation_protect, info.state, info.protect, info.kind],
+        )));
     }
     return region_basic_information(uc, call, round_down(address, PAGE_SIZE)).map(Some);
 }
@@ -853,7 +921,11 @@ pub fn nt_create_debug_object(uc: &mut Engine, call: &Call, args: Arguments) -> 
             return Reply::unsupported(details);
         }
     }
-    let handle = uc.data_mut().process.files.add_handle(Handle::DebugObject);
+    let handle = uc
+        .data_mut()
+        .process
+        .files
+        .add_handle(Handle::DebugObject);
     write_ptr_if_set(uc, call.arch, output, handle)?;
     details.insert("handle".to_string(), handle.into());
     return Reply::value(0, details);
@@ -1109,17 +1181,9 @@ fn system_basic_information(uc: &Engine, call: &Call) -> Vec<u8> {
     let ptr = call.arch.ptr;
     let pointers = 28u64.div_ceil(ptr) * ptr;
     let mut info = vec![0u8; ((pointers + 3 * ptr + 1).div_ceil(ptr) * ptr) as usize];
-    for (index, value) in [
-        0,
-        156250,
-        PAGE_SIZE,
-        0x200000,
-        1,
-        0x200000,
-        REGION_ALIGNMENT,
-    ]
-    .into_iter()
-    .enumerate()
+    for (index, value) in [0, 156250, PAGE_SIZE, 0x200000, 1, 0x200000, REGION_ALIGNMENT]
+        .into_iter()
+        .enumerate()
     {
         put(&mut info, index as u64 * 4, value, 4);
     }
@@ -1363,12 +1427,12 @@ pub fn handler(symbol: &str) -> Option<Handler> {
         "getversionexa" => entry(|uc, _, args| version_info(uc, args[0], true, false), 1),
         "getversionexw" => entry(|uc, _, args| version_info(uc, args[0], false, false), 1),
         "rtlgetversion" => entry(|uc, _, args| version_info(uc, args[0], false, true), 1),
-        "getmodulehandlea" => entry(|uc, _, args| module_handle(uc, args[0], false, false), 1),
-        "loadlibrarya" => entry(|uc, _, args| module_handle(uc, args[0], false, true), 1),
-        "loadlibraryexa" => entry(|uc, _, args| module_handle(uc, args[0], false, true), 3),
-        "getmodulehandlew" => entry(|uc, _, args| module_handle(uc, args[0], true, false), 1),
-        "loadlibraryw" => entry(|uc, _, args| module_handle(uc, args[0], true, true), 1),
-        "loadlibraryexw" => entry(|uc, _, args| module_handle(uc, args[0], true, true), 3),
+        "getmodulehandlea" => entry(|uc, _, args| module_handle(uc, args[0], false), 1),
+        "getmodulehandlew" => entry(|uc, _, args| module_handle(uc, args[0], true), 1),
+        "loadlibrarya" => entry(|uc, _, args| load_library(uc, args[0], false), 1),
+        "loadlibraryw" => entry(|uc, _, args| load_library(uc, args[0], true), 1),
+        "loadlibraryexa" => entry(|uc, _, args| load_library(uc, args[0], false), 3),
+        "loadlibraryexw" => entry(|uc, _, args| load_library(uc, args[0], true), 3),
         "getmodulefilenamew" => entry(get_module_filename_w, 3),
         "getprocaddress" => entry(get_proc_address, 2),
         "getprocessheap" => entry(|_, call, _| Reply::status(call.arch.emu_heap_base), 0),
@@ -1377,7 +1441,8 @@ pub fn handler(symbol: &str) -> Option<Handler> {
         "heapalloc" => entry(|uc, _, args| allocate(uc, args[2]), 3),
         "heaprealloc" => entry(|uc, _, args| allocate(uc, args[3]), 4),
         "heapsize" => entry(heap_size, 3),
-        "heapfree" | "virtualfree" => entry(return_success, 3),
+        "heapfree" => entry(return_success, 3),
+        "virtualfree" => entry(virtual_free, 3),
         "closehandle" => entry(close_handle, 1),
         "virtualalloc" => entry(virtual_alloc, 4),
         "virtualprotect" => entry(virtual_protect, 4),

@@ -7,32 +7,25 @@ use crate::guest::{read_ptr, write_u32_if_set};
 use crate::report::{to_object, Object};
 use crate::tracer::bit32::{state, State};
 use crate::tracer::Engine;
-use crate::windows::bit32::memory::{MemoryError, VirtualMemory32};
 use crate::windows::constants::{
     ERROR_INVALID_ADDRESS, ERROR_INVALID_PARAMETER, ERROR_NOACCESS, ERROR_NOT_ENOUGH_MEMORY,
     STATUS_ACCESS_VIOLATION, STATUS_CONFLICTING_ADDRESSES, STATUS_INVALID_HANDLE,
     STATUS_MEMORY_NOT_ALLOCATED, STATUS_NOT_COMMITTED, STATUS_NO_MEMORY,
 };
-
-fn status_of(failure: MemoryError) -> u64 {
-    return match failure {
-        MemoryError::Status(status) => status,
-        MemoryError::Emulator(_) => STATUS_ACCESS_VIOLATION,
-    };
-}
+use crate::windows::memory::{MemoryError, VirtualMemory};
 
 pub fn in_section(state: &State, address: u64) -> bool {
     return state.section_memory.allocation(address).is_some();
 }
 
-pub fn manager(state: &State, address: u64) -> &VirtualMemory32 {
+pub fn manager(state: &State, address: u64) -> &VirtualMemory {
     if in_section(state, address) {
         return &state.section_memory;
     }
     return &state.virtual_memory;
 }
 
-fn slot(state: &mut State, section: bool) -> &mut VirtualMemory32 {
+fn slot(state: &mut State, section: bool) -> &mut VirtualMemory {
     return if section {
         &mut state.section_memory
     } else {
@@ -43,7 +36,7 @@ fn slot(state: &mut State, section: bool) -> &mut VirtualMemory32 {
 pub fn with_memory<T>(
     uc: &mut Engine,
     section: bool,
-    operation: impl FnOnce(&mut VirtualMemory32, &mut Engine) -> T,
+    operation: impl FnOnce(&mut VirtualMemory, &mut Engine) -> T,
 ) -> T {
     let mut memory = std::mem::take(slot(state(uc.data_mut()), section));
     let result = operation(&mut memory, uc);
@@ -90,7 +83,7 @@ fn allocate(
         json!({ "requested_base": address, "region_size": length, "allocation_type": flags, "protection": protection }),
     );
     let region = with_memory(uc, false, |memory, uc| {
-        memory.allocate(uc, address, length, zero_bits, flags, protection)
+        memory.allocate(uc, call.arch, address, length, zero_bits, flags, protection)
     })?;
     write_region(uc, call, (base, size), region)?;
     return Ok(region);
@@ -104,7 +97,7 @@ pub fn nt_allocate_virtual_memory(uc: &mut Engine, call: &Call, args: Arguments)
             details.insert("region_size".to_string(), length.into());
             Reply::value(0, details)
         }
-        Err(failure) => Reply::value(status_of(failure), details),
+        Err(failure) => Reply::value(failure.status(), details),
     };
 }
 
@@ -119,12 +112,15 @@ fn free(uc: &mut Engine, call: &Call, args: Arguments) -> Result<(), MemoryError
 }
 
 pub fn nt_free_virtual_memory(uc: &mut Engine, call: &Call, args: Arguments) -> Result<Reply> {
-    return Reply::status(free(uc, call, args).err().map_or(0, status_of));
+    return Reply::status(free(uc, call, args).err().map_or(0, MemoryError::status));
 }
 
 fn protect(uc: &mut Engine, call: &Call, args: Arguments) -> Result<bool, MemoryError> {
     let [process, base, size, protection] = *args;
     let (address, length) = memory_arguments(uc, call, process, base, size)?;
+    if !common::protection_applies(uc, address) {
+        return Ok(false);
+    }
     let Some(section) = managed_by_section(uc, address) else {
         return Ok(false);
     };
@@ -144,12 +140,12 @@ pub fn nt_protect_virtual_memory(uc: &mut Engine, call: &Call, args: Arguments) 
     return match protect(uc, call, args) {
         Ok(true) => Reply::status(0),
         Ok(false) => common::nt_protect_virtual_memory(uc, call, args),
-        Err(failure) => Reply::status(status_of(failure)),
+        Err(failure) => Reply::status(failure.status()),
     };
 }
 
-fn memory_error(uc: &mut Engine, failure: MemoryError) -> Result<Reply> {
-    let code = match status_of(failure) {
+pub fn memory_error(uc: &mut Engine, failure: MemoryError) -> Result<Reply> {
+    let code = match failure.status() {
         STATUS_NO_MEMORY => ERROR_NOT_ENOUGH_MEMORY,
         STATUS_CONFLICTING_ADDRESSES | STATUS_MEMORY_NOT_ALLOCATED | STATUS_NOT_COMMITTED => {
             ERROR_INVALID_ADDRESS
@@ -160,10 +156,18 @@ fn memory_error(uc: &mut Engine, failure: MemoryError) -> Result<Reply> {
     return set_error(uc, code, 0);
 }
 
-pub fn virtual_alloc(uc: &mut Engine, _call: &Call, args: Arguments) -> Result<Reply> {
+pub fn virtual_alloc(uc: &mut Engine, call: &Call, args: Arguments) -> Result<Reply> {
     let [address, size, flags, protection] = *args;
     return match with_memory(uc, false, |memory, uc| {
-        memory.allocate(uc, address, size, 0, flags as u32, protection as u32)
+        memory.allocate(
+            uc,
+            call.arch,
+            address,
+            size,
+            0,
+            flags as u32,
+            protection as u32,
+        )
     }) {
         Ok((address, size)) => Reply::value(address, to_object(json!({ "allocation_size": size }))),
         Err(failure) => memory_error(uc, failure),
@@ -182,6 +186,9 @@ pub fn virtual_free(uc: &mut Engine, _call: &Call, args: Arguments) -> Result<Re
 
 pub fn virtual_protect(uc: &mut Engine, call: &Call, args: Arguments) -> Result<Reply> {
     let [address, size, protection, old_pointer] = *args;
+    if !common::protection_applies(uc, address) {
+        return common::virtual_protect(uc, call, args);
+    }
     let Some(section) = managed_by_section(uc, address) else {
         return common::virtual_protect(uc, call, args);
     };

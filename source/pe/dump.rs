@@ -8,7 +8,7 @@ use object::LittleEndian as LE;
 use crate::arch::for_machine;
 use crate::binary::{read_u16, read_u32};
 use crate::error::{error, Result};
-use crate::pe::{align_up, headers_mut, with_optional, word, Pe};
+use crate::pe::{align_up, headers_mut, with_optional, word, OptionalHeaderMut, Pe};
 
 const MAX_HEADERS: usize = 1024 * 1024;
 const SECTION_HEADER_SIZE: usize = 40;
@@ -137,11 +137,11 @@ pub fn dump_pe(
         }
     }
     headers.clear_checksum();
+    // A loader that maps an image away from its preferred base relocates it,
+    // so the dump is only consistent with the base it was read from.
     match &mut headers.optional {
-        crate::pe::OptionalHeaderMut::Bit32(optional) => {
-            optional.image_base.set(LE, word(image_base)?)
-        }
-        crate::pe::OptionalHeaderMut::Bit64(optional) => optional.image_base.set(LE, image_base),
+        OptionalHeaderMut::Bit32(optional) => optional.image_base.set(LE, word(image_base)?),
+        OptionalHeaderMut::Bit64(optional) => optional.image_base.set(LE, image_base),
     }
     with_optional!(headers.optional, |optional| {
         optional.size_of_headers.set(LE, word(raw_header_size)?);

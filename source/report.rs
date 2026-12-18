@@ -64,6 +64,7 @@ pub enum EventKind {
     UnknownImport,
     ImportStub,
     ModuleExit,
+    MappedImageEntry,
     Cpuid,
     Syscall,
     PebMemoryRead,

@@ -9,6 +9,8 @@ use object::pe::{
     IMAGE_SCN_MEM_WRITE,
 };
 use serde::Serialize;
+use serde_json::json;
+use x86rc_emu::Permission;
 
 use crate::accelerate::crc::discover_crc_probe_heads;
 use crate::accelerate::crc_legacy::discover_crc_loops;
@@ -32,10 +34,10 @@ use crate::imports::{
 use crate::log::console;
 use crate::pe::dump::dump_pe;
 use crate::pe::Pe;
-use crate::report::EventKind;
+use crate::report::{to_object, EventKind};
 use crate::tracer::{
-    self, bit64, heap_allocate, map_image_heap, Discovery, Engine, KnownExports, Platform, Section,
-    Syscall, Tracer,
+    self, add_event, bit64, heap_allocate, map_image_heap, Discovery, Engine, KnownExports,
+    Platform, Section, Syscall, Tracer, Unpack,
 };
 use crate::windows::{
     self, collect_imports, handler_key, round_up, Environment, SetupInput, HOST_PATH, PAGE_SIZE,
@@ -62,10 +64,14 @@ fn convention_of(arch: &Arch) -> &'static Convention {
     return &accelerate64::CONVENTION;
 }
 
-fn discover(uc: &mut Engine, pe: &Pe, environment: &Environment) -> Result<()> {
+fn discover(
+    uc: &mut Engine,
+    pe: &Pe,
+    (image_start, image_end): (u64, u64),
+    entry: u64,
+) -> Result<()> {
     let arch = uc.data().arch;
     let convention = convention_of(arch);
-    let image_start = environment.image_start;
     let crc_loops = discover_crc_loops(pe, convention);
     let crc_probe_heads: BTreeSet<u64> = discover_crc_probe_heads(pe, arch.bits)
         .into_iter()
@@ -87,11 +93,9 @@ fn discover(uc: &mut Engine, pe: &Pe, environment: &Environment) -> Result<()> {
     let mut ranges = Vec::new();
     for (index, section) in sections.iter().enumerate() {
         let start = image_start + u64::from(section.virtual_address);
-        let end = sections
-            .get(index + 1)
-            .map_or(environment.image_end, |next| {
-                image_start + u64::from(next.virtual_address)
-            });
+        let end = sections.get(index + 1).map_or(image_end, |next| {
+            image_start + u64::from(next.virtual_address)
+        });
         ranges.push(Section {
             start,
             end,
@@ -108,7 +112,7 @@ fn discover(uc: &mut Engine, pe: &Pe, environment: &Environment) -> Result<()> {
         .map(|(range, _)| (range.start, range.end, range.name.clone()))
         .collect();
     uc.data_mut().discovery = Discovery {
-        entry_address: environment.entry,
+        entry_address: entry,
         sections: ranges,
         packed_ranges,
         crc_loops,
@@ -120,12 +124,7 @@ fn discover(uc: &mut Engine, pe: &Pe, environment: &Environment) -> Result<()> {
     return Ok(());
 }
 
-fn install_environment(
-    uc: &mut Engine,
-    pe: &Pe,
-    environment: Environment,
-    input: &Path,
-) -> Result<()> {
+fn install_environment(uc: &mut Engine, environment: Environment, input: &Path) -> Result<()> {
     let tracer = uc.data_mut();
     let platform = &tracer.platform;
     let targets: Targets = environment
@@ -140,25 +139,11 @@ fn install_environment(
             (address, Rc::new(ImportTarget { key, handler }))
         })
         .collect();
-    if let Platform::Bit64(state) = &mut tracer.platform {
-        let directory = pe.directory(IMAGE_DIRECTORY_ENTRY_EXCEPTION)?;
-        state.trap_flag = bit64::trap_flag::TrapFlag::new(
-            environment.image_start,
-            (directory.virtual_address.into(), directory.size.into()),
-        );
-        tracer.imports.arx = Some(ArxImportDecoder::new(
-            environment.image_start,
-            environment.image_end,
-            &targets,
-        ));
-    }
     if let Platform::Bit32(state) = &mut tracer.platform {
         state.wow64 = environment.wow64;
     }
     tracer.imports.targets = targets;
     let process = &mut tracer.process;
-    process.image_start = environment.image_start;
-    process.image_end = environment.image_end;
     process.known = KnownExports::new(
         &environment.modules.module_bases,
         &environment.modules.export_lookup,
@@ -185,17 +170,90 @@ fn install_environment(
     return Ok(());
 }
 
+/// Points the tracer at the image being unpacked: the input at startup, or a
+/// PE image the input mapped into memory itself and transferred control to.
+fn adopt_image(uc: &mut Engine, pe: &Pe, image_start: u64, entry: u64) -> Result<()> {
+    let image_end = image_start + pe.image_size();
+    map_image_heap(
+        uc,
+        round_up(image_start + pe.next_section_rva()?, PAGE_SIZE),
+    )?;
+    discover(uc, pe, (image_start, image_end), entry)?;
+    let tracer = uc.data_mut();
+    if let Platform::Bit64(state) = &mut tracer.platform {
+        let directory = pe.directory(IMAGE_DIRECTORY_ENTRY_EXCEPTION)?;
+        state.trap_flag = bit64::trap_flag::TrapFlag::new(
+            image_start,
+            (directory.virtual_address.into(), directory.size.into()),
+        );
+        tracer.imports.arx = Some(ArxImportDecoder::new(
+            image_start,
+            image_end,
+            &tracer.imports.targets,
+        ));
+    }
+    tracer.process.image_start = image_start;
+    tracer.process.image_end = image_end;
+    tracer.discovery.encoded_string_keys = recover_keys(&pe.data);
+    return Ok(());
+}
+
+/// Returns the PE image entered when emulation left the module for the entry
+/// point of an image inside a private allocation, as a loader does after
+/// decrypting and manually mapping its payload.
+fn mapped_image(uc: &Engine) -> Result<Option<Pe>> {
+    let tracer = uc.data();
+    let Some(event) = tracer
+        .stop_reason()
+        .filter(|event| event.kind == EventKind::ModuleExit)
+    else {
+        return Ok(None);
+    };
+    let address = event.address;
+    let Some((base, size)) = tracer.allocation_at(address) else {
+        return Ok(None);
+    };
+    let Ok(headers) = Pe::load(uc.mem_read_as_vec(base, size.min(PAGE_SIZE) as usize)?) else {
+        return Ok(None);
+    };
+    let arch = tracer.arch;
+    let header = headers.optional_header;
+    let image_size = headers.image_size();
+    if headers.machine != arch.machine
+        || header.magic != arch.magic
+        || image_size > size
+        || base + u64::from(header.address_of_entry_point) != address
+    {
+        return Ok(None);
+    }
+    let image = uc.mem_read_as_vec(base, image_size as usize)?;
+    return Pe::from_memory_image(image, base).map(Some);
+}
+
+fn enter_mapped_image(uc: &mut Engine, pe: &Pe, entry: u64) -> Result<()> {
+    let image_start = pe.optional_header.image_base;
+    // Map the image like an input loaded at startup: the tracer owns its page
+    // permissions from here on, and protection changes the guest makes to it
+    // are reported but not applied.
+    uc.mem_protect(image_start, pe.image_size(), Permission::ALL)?;
+    uc.data_mut().unpack = Unpack::default();
+    add_event(
+        uc,
+        EventKind::MappedImageEntry,
+        entry,
+        to_object(json!({
+            "image_base": image_start,
+            "image_size": pe.image_size(),
+            "section_count": pe.sections.len(),
+        })),
+    );
+    return adopt_image(uc, pe, image_start, entry);
+}
+
 fn import_report(uc: &Engine, import_slots: &SlotMap<ImportKey>) -> Result<ImportReport> {
     let tracer = uc.data();
     let arch = tracer.arch;
-    let restored = tracer
-        .restored_image_start
-        .and_then(|start| tracer.restored_image_pe.as_ref().map(|pe| (start, pe)));
-    let input_image_base = tracer.process.image_start;
-    let image_base = restored.map_or(input_image_base, |(start, _)| start);
-    let image_end = restored.map_or(tracer.process.image_end, |(start, pe)| {
-        start + pe.image_size()
-    });
+    let image_base = tracer.process.image_start;
     let record = |key: &ImportKey, slot: u64, emu_address: u64| {
         ImportRecord::from_key(key, slot - image_base, Some(emu_address))
     };
@@ -207,9 +265,6 @@ fn import_report(uc: &Engine, import_slots: &SlotMap<ImportKey>) -> Result<Impor
         .collect();
     let mut resolved: Vec<ImportRecord> = Vec::new();
     for (slot, address) in &tracer.unpack.resolved_import_writes {
-        if !(image_base..image_end).contains(slot) {
-            continue;
-        }
         let target = tracer
             .imports
             .targets
@@ -234,47 +289,24 @@ fn import_report(uc: &Engine, import_slots: &SlotMap<ImportKey>) -> Result<Impor
             .get(&(base, windows::export_key(symbol)))
             .copied()
             .ok_or_else(|| error(format!("export missing for {} {}", module, symbol)))?;
-        bootstrap.push(ImportRecord::from_key(
-            key,
-            slot - input_image_base,
-            Some(target),
-        ));
+        bootstrap.push(record(key, slot, target));
         target_to_key.insert(target, key.clone());
     }
     let mut recovered: Vec<ImportRecord> = Vec::new();
-    let mut scan_section = |start: u64, end: u64| -> Result<()> {
-        let data = uc.mem_read_as_vec(start, (end - start) as usize)?;
+    for section in &tracer.discovery.sections {
+        let data = uc.mem_read_as_vec(section.start, (section.end - section.start) as usize)?;
         for offset in (0..data.len().saturating_sub(arch.ptr_len() - 1)).step_by(arch.ptr_len()) {
             let target = arch.read_ptr(&data, offset)?;
             let Some(key) = target_to_key.get(&target) else {
                 continue;
             };
-            let slot = start + offset as u64;
+            let slot = section.start + offset as u64;
             if tracer.unpack.resolved_import_writes.contains_key(&slot)
-                || (restored.is_none() && import_slots.contains_key(slot))
+                || import_slots.contains_key(slot)
             {
                 continue;
             }
-            let scanned = record(key, slot, target);
-            if restored.is_some() {
-                resolved.push(scanned);
-            } else {
-                recovered.push(scanned);
-            }
-        }
-        return Ok(());
-    };
-    if let Some((start, pe)) = restored {
-        for section in &pe.sections {
-            let section_start = start + u64::from(section.virtual_address);
-            scan_section(
-                section_start,
-                section_start + u64::from(section.mapped_size()),
-            )?;
-        }
-    } else {
-        for section in &tracer.discovery.sections {
-            scan_section(section.start, section.end)?;
+            recovered.push(record(key, slot, target));
         }
     }
     if let Platform::Bit32(_) = tracer.platform {
@@ -293,16 +325,16 @@ fn import_report(uc: &Engine, import_slots: &SlotMap<ImportKey>) -> Result<Impor
             }
         }
     }
-    resolved.sort_unstable_by_key(|record| record.slot_rva);
     let mut encoded: Vec<EncodedImport> = Vec::new();
     let arx = tracer
         .imports
         .arx
         .as_ref()
-        .filter(|arx| restored.is_none() && !arx.observations.is_empty());
+        .filter(|arx| !arx.observations.is_empty());
     let keys = &tracer.discovery.encoded_string_keys;
     if !keys.is_empty() || arx.is_some() {
-        let image = uc.mem_read_as_vec(image_base, (image_end - image_base) as usize)?;
+        let image =
+            uc.mem_read_as_vec(image_base, (tracer.process.image_end - image_base) as usize)?;
         if !keys.is_empty() {
             let decoder = XorImportDecoder {
                 image_base,
@@ -399,16 +431,11 @@ fn rebuild(
     let arch = options.arch;
     let tracer = uc.data();
     let ranges = tracer.restored_ranges();
-    let dump_start = tracer.restored_image_start.unwrap_or(mapped_start);
     let dumped = dump_pe(
         |address, buffer| Ok(uc.mem_read(address, buffer)?),
-        dump_start,
+        mapped_start,
     )?;
-    let mut dumped = if tracer.restored_image_start.is_some() {
-        dumped
-    } else {
-        write_devirt_section(uc, dumped)?
-    };
+    let mut dumped = write_devirt_section(uc, dumped)?;
     if arch.bits == 32 {
         dumped = preserve_import_lookups(dumped, pe)?;
     }
@@ -417,11 +444,7 @@ fn rebuild(
         dumped,
         report,
         &ranges,
-        if tracer.restored_image_start.is_some() {
-            None
-        } else {
-            Some(&tracer.imports.targets)
-        },
+        Some(&tracer.imports.targets),
     )?;
     let metadata = import_address_metadata(&rebuilt, report, &reconstruction)?;
     export(options.output, &rebuilt, &metadata)?;
@@ -460,19 +483,17 @@ fn start(
         let environment = windows::bit64::process::setup(&mut uc, &input)?;
         (uc, environment)
     };
-    let next_section = pe.optional_header.image_base + pe.next_section_rva()?;
-    map_image_heap(&mut uc, round_up(next_section, PAGE_SIZE))?;
     console("running trace");
     let setup_finished = Instant::now();
     let mapped_start = environment.image_start;
-    discover(&mut uc, pe, &environment)?;
-    install_environment(&mut uc, pe, environment, options.input)?;
+    let entry = environment.entry;
+    install_environment(&mut uc, environment, options.input)?;
+    adopt_image(&mut uc, pe, mapped_start, entry)?;
     if arch.bits == 32 {
         windows::bit32::process::initialize_tls(&mut uc, pe, heap_allocate)?;
     }
     let tracer = uc.data_mut();
     tracer.process.files.add_file(name, Rc::clone(&pe.data));
-    tracer.discovery.encoded_string_keys = recover_keys(&pe.data);
     tracer
         .process
         .files
@@ -513,7 +534,29 @@ fn unpack(options: &Options, pe: &Pe, catalog: &Rc<Catalog>) -> Result<()> {
     let (mut uc, mapped_start) = start(options, pe, catalog, &name, &import_slots)?;
     let entry_started = Instant::now();
     console("emulating unpacker");
-    let failure = emulate(&mut uc, entry, options.single_step)?;
+    let mut mapped: Option<(Pe, SlotMap<ImportKey>)> = None;
+    let mut entry = entry;
+    let failure = loop {
+        let failure = emulate(&mut uc, entry, options.single_step)?;
+        if failure.is_some() {
+            break failure;
+        }
+        let Some(image) = mapped_image(&uc)? else {
+            break None;
+        };
+        entry = uc.data().stop_reason().map_or(entry, |event| event.address);
+        console(&format!(
+            "following mapped image 0x{:x} entry 0x{:x}",
+            image.optional_header.image_base, entry
+        ));
+        let slots = collect_imports(&image)?;
+        enter_mapped_image(&mut uc, &image, entry)?;
+        mapped = Some((image, slots));
+    };
+    let (pe, import_slots, mapped_start) = match &mapped {
+        Some((image, slots)) => (image, slots, image.optional_header.image_base),
+        None => (pe, &import_slots, mapped_start),
+    };
     let stop_reason = uc.data().stop_reason();
     let reached =
         stop_reason.is_some_and(|event| event.kind == EventKind::EmulationReachedUnpackedEntry);
@@ -528,7 +571,7 @@ fn unpack(options: &Options, pe: &Pe, catalog: &Rc<Catalog>) -> Result<()> {
         "entrypoint reached in {:.1} seconds",
         entry_started.elapsed().as_secs_f64()
     ));
-    let report = import_report(&uc, &import_slots)?;
+    let report = import_report(&uc, import_slots)?;
     console("rebuilding binary");
     let reconstruction = rebuild(&uc, pe, &report, options, mapped_start)
         .map_err(|failure| error(format!("export failed {}", failure.0)))?;
