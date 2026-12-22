@@ -30,6 +30,17 @@ const SEGMENTS: [(u64, u64, u64, u64); 5] = [
 const KERNEL_STACK_SELECTOR: u64 = 0x10;
 const USER_DATA_SELECTOR: u64 = 0x2B;
 const TEB_SELECTOR: u64 = 0x53;
+const PROCESSOR_ARCHITECTURE_AMD64: u64 = 9;
+
+/// Whether the segment a selector names starts at address zero, as all but
+/// the one with the TEB do.
+pub fn is_flat(selector: u64) -> bool {
+    let offset = selector & !3;
+    return offset == 0
+        || SEGMENTS
+            .iter()
+            .any(|(known, base, ..)| *known == offset && *base == 0);
+}
 
 pub struct Bit32Modules<'a> {
     pub wow64: bool,
@@ -120,7 +131,41 @@ pub fn prepare_user_mode<D>(uc: &mut Engine<D>, stack_pointer: u64, wow64: bool)
     uc.reg_write(Register::Fs, TEB_SELECTOR)?;
     guest::write_u32(uc, BIT32.teb_base, 0xFFFF_FFFF)?;
     if wow64 {
+        uc.reg_write(Register::Gs, USER_DATA_SELECTOR)?;
         guest::write_u32(uc, BIT32.teb_base + 0xC0, WOW64_CALL)?;
+        // NativeProcessorArchitecture, in a page all processes share.
+        let native = KUSER_SHARED_DATA_BASE + 0x26A;
+        guest::write_u16(uc, native, PROCESSOR_ARCHITECTURE_AMD64)?;
     }
     return Ok(());
+}
+
+#[cfg(test)]
+mod tests {
+    use x86rc_emu::Permission;
+
+    use super::*;
+    use crate::arch::BIT64;
+    use crate::windows::{new_engine, PAGE_SIZE};
+
+    #[test]
+    fn only_a_wow64_process_sees_signs_of_64_bit_windows() {
+        for (wow64, architecture, selector) in [(true, 9, 0x2B), (false, 0, 0)] {
+            let mut uc = new_engine(if wow64 { &BIT64 } else { &BIT32 }, ());
+            let stack = BIT32.stack_base;
+            for page in [
+                KUSER_SHARED_DATA_BASE,
+                BIT32.return_sentinel,
+                BIT32.teb_base,
+                stack,
+            ] {
+                uc.mem_map(page, PAGE_SIZE, Permission::ALL).unwrap();
+            }
+            prepare_user_mode(&mut uc, stack + 0x800, wow64).unwrap();
+            let field = KUSER_SHARED_DATA_BASE + 0x26A;
+            let native = guest::read_uint(&uc, field, 2).unwrap();
+            assert_eq!(native, architecture);
+            assert_eq!(uc.reg_read(Register::Gs).unwrap(), selector);
+        }
+    }
 }

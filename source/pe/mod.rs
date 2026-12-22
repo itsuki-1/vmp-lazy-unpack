@@ -1,25 +1,27 @@
 pub mod dump;
+pub mod placement;
 pub mod unwind;
 
 use std::collections::HashSet;
+use std::ops::Range;
 use std::rc::Rc;
 
 use object::pe::{
-    ImageDataDirectory, ImageDosHeader, ImageFileHeader, ImageImportDescriptor, ImageNtHeaders32,
-    ImageNtHeaders64, ImageOptionalHeader32, ImageOptionalHeader64, ImageSectionHeader,
-    ImageTlsDirectory32, SectionFlags, IMAGE_DIRECTORY_ENTRY_IMPORT, IMAGE_DIRECTORY_ENTRY_TLS,
-    IMAGE_FILE_DLL, IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_I386,
-    IMAGE_NT_OPTIONAL_HDR32_MAGIC, IMAGE_NT_OPTIONAL_HDR64_MAGIC, IMAGE_NUMBEROF_DIRECTORY_ENTRIES,
-    IMAGE_SCN_MEM_EXECUTE,
+    DllFlags, ImageDataDirectory, ImageDosHeader, ImageFileHeader, ImageImportDescriptor,
+    ImageNtHeaders32, ImageNtHeaders64, ImageOptionalHeader32, ImageOptionalHeader64,
+    ImageSectionHeader, SectionFlags, IMAGE_DIRECTORY_ENTRY_IMPORT, IMAGE_DIRECTORY_ENTRY_SECURITY,
+    IMAGE_DLLCHARACTERISTICS_FORCE_INTEGRITY, IMAGE_FILE_DLL, IMAGE_FILE_MACHINE_AMD64,
+    IMAGE_FILE_MACHINE_I386, IMAGE_NT_OPTIONAL_HDR32_MAGIC, IMAGE_NT_OPTIONAL_HDR64_MAGIC,
+    IMAGE_NUMBEROF_DIRECTORY_ENTRIES, IMAGE_SCN_MEM_EXECUTE,
 };
 use object::read::pe::{
     optional_header_magic, DataDirectories, ExportTable, ImageNtHeaders, ImageOptionalHeader,
-    Import as Thunk, SectionTable,
+    ImageThunkData, ImportTable, SectionTable,
 };
 use object::{pod, LittleEndian as LE, Pod};
 
 use crate::arch::{for_machine, Arch};
-use crate::binary::{ascii_lossy, clamped_slice};
+use crate::binary::{ascii_lossy, clamped_slice, read_u16, read_u32};
 use crate::error::{error, Result};
 use crate::imports::Symbol;
 use crate::windows::{round_up, PAGE_SIZE};
@@ -36,6 +38,7 @@ pub struct OptionalHeader {
     pub size_of_initialized_data: u32,
     pub section_alignment: u32,
     pub file_alignment: u32,
+    pub dll_characteristics: u16,
 }
 
 impl OptionalHeader {
@@ -129,6 +132,7 @@ pub struct Export {
     pub forwarded: bool,
 }
 
+#[derive(Clone)]
 pub struct Pe {
     pub data: Rc<Vec<u8>>,
     pub machine: u16,
@@ -136,6 +140,7 @@ pub struct Pe {
     pub optional_header: OptionalHeader,
     pub directories: Vec<DataDirectory>,
     pub sections: Vec<Section>,
+    in_memory: bool,
 }
 
 pub enum OptionalHeaderMut<'a> {
@@ -163,6 +168,22 @@ pub(crate) use with_optional;
 impl HeadersMut<'_> {
     pub fn clear_checksum(&mut self) {
         with_optional!(&mut self.optional, |optional| optional.check_sum.set(LE, 0));
+    }
+
+    /// The signature fits no other file. One that asks Windows to check it
+    /// would not start without.
+    pub fn clear_signature(&mut self) {
+        if let Some(directory) = self.directories.get_mut(IMAGE_DIRECTORY_ENTRY_SECURITY) {
+            directory.virtual_address.set(LE, 0);
+            directory.size.set(LE, 0);
+        }
+        with_optional!(&mut self.optional, |optional| {
+            let flags = optional.dll_characteristics.get(LE).0;
+            let checked = IMAGE_DLLCHARACTERISTICS_FORCE_INTEGRITY.0;
+            optional
+                .dll_characteristics
+                .set(LE, DllFlags(flags & !checked));
+        });
     }
 }
 
@@ -276,7 +297,9 @@ impl Pe {
             OptionalHeaderMut::Bit32(optional) => optional.image_base.set(LE, word(image_base)?),
             OptionalHeaderMut::Bit64(optional) => optional.image_base.set(LE, image_base),
         }
-        return Pe::parse(image);
+        let mut pe = Pe::parse(image)?;
+        pe.in_memory = true;
+        return Ok(pe);
     }
 
     fn load_with<H: ImageNtHeaders>(data: Rc<Vec<u8>>) -> Result<Pe> {
@@ -292,6 +315,7 @@ impl Pe {
             size_of_initialized_data: header.size_of_initialized_data(),
             section_alignment: header.section_alignment(),
             file_alignment: header.file_alignment(),
+            dll_characteristics: header.dll_characteristics().0,
         };
         let machine = file.machine.get(LE).0;
         let characteristics = file.characteristics.get(LE).0;
@@ -314,6 +338,7 @@ impl Pe {
             optional_header,
             directories,
             sections,
+            in_memory: false,
         });
     }
 
@@ -407,6 +432,49 @@ impl Pe {
         );
     }
 
+    /// File offset behind the last section.
+    pub fn raw_end(&self) -> usize {
+        let headers = self.optional_header.size_of_headers as usize;
+        return self
+            .sections
+            .iter()
+            .filter(|section| section.size_of_raw_data != 0)
+            .map(|section| section.pointer_to_raw_data as usize + section.size_of_raw_data as usize)
+            .fold(headers, usize::max);
+    }
+
+    /// File range of the signature. Tools that change a signed file can leave
+    /// its directory behind, so the table has to look like one.
+    fn signature(&self) -> Option<Range<usize>> {
+        let directory = self.directory(IMAGE_DIRECTORY_ENTRY_SECURITY).ok()?;
+        // Unlike in the other directories this is a file offset.
+        let start = directory.virtual_address as usize;
+        let table = self.data.get(start..)?.get(..directory.size as usize)?;
+        let length = read_u32(table, 0).ok()? as usize;
+        let revision = read_u16(table, 4).ok()?;
+        let valid = (8..=table.len()).contains(&length) && matches!(revision, 0x100 | 0x200);
+        return valid.then_some(start..start + table.len());
+    }
+
+    /// Data that a program carries behind its last section, like the files of
+    /// an installer. The signature is not part of it, as it fits no other file.
+    pub fn overlay(&self) -> Vec<u8> {
+        if self.in_memory {
+            return Vec::new();
+        }
+        let end = self.data.len();
+        let start = self.raw_end().min(end);
+        let signature = self
+            .signature()
+            .filter(|range| range.start >= start)
+            .unwrap_or(end..end);
+        return [
+            &self.data[start..signature.start],
+            &self.data[signature.end..],
+        ]
+        .concat();
+    }
+
     pub fn next_section_rva(&self) -> Result<u64> {
         let end = self.sections.iter().map(Section::end_rva).max();
         align_up(
@@ -431,13 +499,16 @@ impl Pe {
         let count =
             u16::try_from(self.sections.len() + 1).map_err(|_| error("int too big to convert"))?;
         let virtual_address = self.next_section_rva()?;
-        let virtual_size = content.len() as u64;
+        // Windows refuses a section without a size.
+        let virtual_size = (content.len() as u64).max(1);
         let pointer = align_up(self.data.len() as u64, file_alignment)?;
-        let raw_size = align_up(virtual_size, file_alignment)?;
+        let raw_size = align_up(content.len() as u64, file_alignment)?;
         let image_size = align_up(virtual_address + virtual_size, section_alignment)?;
         let initialized = u64::from(self.optional_header.size_of_initialized_data) + raw_size;
 
         let mut data = self.take_data();
+        // Growing on demand would double the space for the whole file.
+        data.reserve_exact((pointer + raw_size) as usize - data.len());
         data.resize(pointer as usize, 0);
         data.extend_from_slice(content);
         data.resize((pointer + raw_size) as usize, 0);
@@ -547,6 +618,14 @@ impl Pe {
         let Some(table) = directories.import_table(self.data.as_slice(), &sections)? else {
             return Ok(Vec::new());
         };
+        // The parser stays in one section, but Windows reads a name or a list
+        // of thunks wherever it is.
+        let part_at = |address: u32| -> Result<ImportTable<'_>> {
+            let (data, section) = sections
+                .pe_data_containing(self.data.as_slice(), address)
+                .ok_or_else(|| error("import data outside the sections"))?;
+            return Ok(ImportTable::new(data, section, address));
+        };
         let pointer_size = size_of::<H::ImageThunkData>() as u64;
         let mut rva = u64::from(self.directory(IMAGE_DIRECTORY_ENTRY_IMPORT)?.virtual_address);
         let mut iterator = table.descriptors()?;
@@ -558,19 +637,26 @@ impl Pe {
             let first_thunk = descriptor.first_thunk.get(LE);
             let name = descriptor.name.get(LE);
             let parsed = || -> Result<(String, Vec<Import>)> {
-                let dll = ascii_lossy(table.name(name)?);
+                let dll = ascii_lossy(part_at(name)?.name(name)?);
                 let lookup = if original_first_thunk == 0 {
                     first_thunk
                 } else {
                     original_first_thunk
                 };
-                let mut thunks = table.thunks(lookup)?;
+                let mut thunks = part_at(lookup)?.thunks(lookup)?;
                 let mut imports = Vec::new();
                 let mut slot = u64::from(first_thunk);
                 while let Some(thunk) = thunks.next::<H>()? {
-                    let symbol = match table.import::<H>(thunk)? {
-                        Thunk::Ordinal(ordinal) => Symbol::Ordinal(ordinal),
-                        Thunk::Name(_, name) => Symbol::Name(ascii_lossy(name)),
+                    // The parser takes the low half of a function's address
+                    // for the place of a name.
+                    if !thunk.is_ordinal() && thunk.raw() > u64::from(u32::MAX) {
+                        return Err(error("import thunk holds an address"));
+                    }
+                    let symbol = if thunk.is_ordinal() {
+                        Symbol::Ordinal(thunk.ordinal())
+                    } else {
+                        let (_, name) = part_at(thunk.address())?.hint_name(thunk.address())?;
+                        Symbol::Name(ascii_lossy(name))
                     };
                     imports.push(Import {
                         symbol,
@@ -644,18 +730,108 @@ impl Pe {
         }
         return Ok(exports);
     }
+}
 
-    pub fn tls32(&self) -> Result<Option<ImageTlsDirectory32>> {
-        let directory = self.directory(IMAGE_DIRECTORY_ENTRY_TLS)?;
-        if directory.virtual_address == 0 {
-            return Ok(None);
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::arch::{BIT32, BIT64};
+    use crate::binary::write_u32;
+    use crate::testing::{PeBuilder, DATA};
+
+    /// A file with this data behind its section, and a security directory for
+    /// the given part of that data.
+    fn with_overlay(arch: &'static Arch, data: &[u8], signature: (usize, usize)) -> Pe {
+        let mut builder = PeBuilder::new(arch);
+        builder.section(".data", DATA, b"content");
+        let end = builder.build().len();
+        let (start, size) = signature;
+        let index = IMAGE_DIRECTORY_ENTRY_SECURITY;
+        builder.directory(index, (end + start) as u64, size as u64);
+        let mut file = builder.build();
+        file.extend_from_slice(data);
+        return Pe::parse(file).unwrap();
+    }
+
+    fn certificate() -> Vec<u8> {
+        let mut table = vec![0x30; 24];
+        write_u32(&mut table, 0, 24).unwrap();
+        write_u32(&mut table, 4, 0x0002_0200).unwrap();
+        return table;
+    }
+
+    #[test]
+    fn data_behind_the_sections_comes_without_the_signature() {
+        for arch in [&BIT64, &BIT32] {
+            assert!(with_overlay(arch, &[], (0, 0)).overlay().is_empty());
+            assert_eq!(with_overlay(arch, b"archive", (0, 0)).overlay(), b"archive");
+            let table = certificate();
+            let signed = with_overlay(arch, &table, (0, 24));
+            assert!(signed.overlay().is_empty());
+            let data = [b"archive ", &table[..], b"tail"].concat();
+            let signed = with_overlay(arch, &data, (8, 24));
+            assert_eq!(signed.overlay(), b"archive tail");
+            // A directory that was left behind by a tool points anywhere.
+            for signature in [(0, 8), (4, 24), (8, 0x1000)] {
+                assert_eq!(with_overlay(arch, &data, signature).overlay(), data);
+            }
         }
-        let bytes = self.bytes_at(
-            u64::from(directory.virtual_address),
-            size_of::<ImageTlsDirectory32>(),
-        )?;
-        let (tls, _) = pod::from_bytes::<ImageTlsDirectory32>(bytes)
-            .map_err(|_| error("truncated tls directory"))?;
-        return Ok(Some(*tls));
+    }
+
+    #[test]
+    fn the_parts_of_an_import_table_can_be_in_different_sections() {
+        for arch in [&BIT64, &BIT32] {
+            let mut builder = PeBuilder::new(arch);
+            let library = builder.section(".one", DATA, b"library.dll\0");
+            let name = builder.section(".two", DATA, b"\0\0Function\0");
+            let mut table = vec![0; 3 * arch.ptr_len()];
+            arch.write_ptr(&mut table, 0, name).unwrap();
+            let by_number = arch.ordinal_flag | 7;
+            arch.write_ptr(&mut table, arch.ptr_len(), by_number)
+                .unwrap();
+            let slots = builder.section(".three", DATA, &table);
+            let mut descriptors = vec![0; 40];
+            write_u32(&mut descriptors, 12, library).unwrap();
+            write_u32(&mut descriptors, 16, slots).unwrap();
+            let directory = builder.section(".four", DATA, &descriptors);
+            builder.directory(IMAGE_DIRECTORY_ENTRY_IMPORT, directory, 40);
+            let imports = Pe::parse(builder.build()).unwrap().imports().unwrap();
+            assert_eq!(imports.len(), 1);
+            assert_eq!(imports[0].dll, "library.dll");
+            let found: Vec<_> = imports[0]
+                .imports
+                .iter()
+                .map(|import| (import.rva, import.symbol.to_string()))
+                .collect();
+            let expected = [
+                (slots, "Function".to_string()),
+                (slots + arch.ptr, "ordinal_7".to_string()),
+            ];
+            assert_eq!(found, expected);
+        }
+    }
+
+    #[test]
+    fn an_empty_section_takes_space() {
+        for arch in [&BIT64, &BIT32] {
+            let pe = with_overlay(arch, &[], (0, 0))
+                .append_section(*b".empty\0\0", &[], DATA)
+                .and_then(|pe| pe.append_section(*b".next\0\0\0", b"content", DATA))
+                .unwrap();
+            let [_, empty, next] = &pe.sections[..] else {
+                panic!("{} sections", pe.sections.len());
+            };
+            assert_ne!(empty.virtual_size, 0);
+            assert!(empty.virtual_address < next.virtual_address);
+        }
+    }
+
+    #[test]
+    fn an_image_in_memory_has_nothing_behind_its_sections() {
+        let file = with_overlay(&BIT64, b"archive", (0, 0));
+        let mut image = file.mapped_image();
+        image[0x1800] = 1;
+        let pe = Pe::from_memory_image(image, 0x1_8000_0000).unwrap();
+        assert!(pe.overlay().is_empty());
     }
 }

@@ -12,8 +12,10 @@ use crate::tracer::traps::{
     clear_trap_flag, dispatch_event, return_event, single_step_trap, unsupported_event,
 };
 use crate::tracer::{
-    add_event, fail, map_step_area, restore_context, stop, write_exception_record, Engine, Platform,
+    add_event, fail, map_step_area, read_register, restore_context, stop, write_exception_record,
+    Engine, Platform,
 };
+use crate::windows::bit64::process::SELECTORS;
 use crate::windows::constants::STATUS_SINGLE_STEP;
 use crate::windows::round_up;
 use crate::x86::TRAP_FLAG;
@@ -70,12 +72,31 @@ pub fn interrupt(uc: &mut Engine, number: u32) {
     let Some((rip, flags)) = single_step_trap(uc, number, active) else {
         return;
     };
-    if let Err(failure) = start(uc, rip, flags) {
+    // Windows clears the trap flag before it calls a handler, so one that
+    // just continues is not stepped again.
+    if let Err(failure) = start(uc, STATUS_SINGLE_STEP, rip, flags & !TRAP_FLAG) {
         unsupported_event(uc, rip, failure.0);
     }
 }
 
-fn start(uc: &mut Engine, rip: u64, flags: u64) -> Result<()> {
+/// Raises the exception `code` for the instruction at `rip`.
+pub fn raise(uc: &mut Engine, code: u64, rip: u64) {
+    if trap_flag(uc).active {
+        unsupported_event(uc, rip, "nested exception".to_string());
+        return;
+    }
+    // The context has to show the instruction, which has passed already.
+    let flags = read_register(uc, Register::Eflags);
+    let raised = uc
+        .reg_write(Register::Rip, rip)
+        .map_err(Into::into)
+        .and_then(|_| start(uc, code, rip, flags));
+    if let Err(failure) = raised {
+        unsupported_event(uc, rip, failure.0);
+    }
+}
+
+fn start(uc: &mut Engine, code: u64, rip: u64, flags: u64) -> Result<()> {
     let flag = trap_flag(uc);
     let (base, (rva, size)) = (flag.base, flag.directory);
     if size == 0 || size % 12 != 0 || size > 12 * 1_000_000 {
@@ -90,7 +111,7 @@ fn start(uc: &mut Engine, rip: u64, flags: u64) -> Result<()> {
             && offset < u64::from(function.end_address.get(LE))
     });
     let (Some((index, function)), None) = (matches.next(), matches.next()) else {
-        return Err(error("single step function missing or ambiguous"));
+        return Err(error("exception in a missing or ambiguous function"));
     };
     let [begin, end, unwind] = [
         function.begin_address,
@@ -102,13 +123,13 @@ fn start(uc: &mut Engine, rip: u64, flags: u64) -> Result<()> {
     uc.mem_read(base + unwind, &mut header)?;
     let [version_flags, prologue, count, frame] = header;
     if version_flags & 7 != 1 || !matches!(version_flags >> 3, 1 | 3) {
-        return Err(error("unsupported single step handler"));
+        return Err(error("unsupported exception handler"));
     }
     let frame_register = usize::from(frame & 15);
     if ![3, 5, 6, 7, 12, 13, 14, 15].contains(&frame_register)
         || rip - base < begin + u64::from(prologue)
     {
-        return Err(error("unsupported single step frame"));
+        return Err(error("unsupported exception frame"));
     }
     let establisher = uc
         .reg_read(GPR64[frame_register])?
@@ -122,6 +143,9 @@ fn start(uc: &mut Engine, rip: u64, flags: u64) -> Result<()> {
     let mut blob = vec![0u8; CONTEXT_SIZE];
     write_u32(&mut blob, 0x30, 0x10_001F)?;
     write_u32(&mut blob, 0x34, uc.reg_read(Register::Mxcsr)?)?;
+    for (field, (_, selector)) in blob[0x38..].chunks_exact_mut(2).zip(SELECTORS) {
+        field.copy_from_slice(&selector.to_le_bytes());
+    }
     write_u32(&mut blob, 0x44, flags)?;
     for (index, register) in context_registers().enumerate() {
         write_u64(&mut blob, 0x78 + index * 8, uc.reg_read(*register)?)?;
@@ -131,7 +155,7 @@ fn start(uc: &mut Engine, rip: u64, flags: u64) -> Result<()> {
             .copy_from_slice(&uc.reg_read_long(*register)?[..16]);
     }
     uc.mem_write(AREA_CONTEXT, &blob)?;
-    write_exception_record(uc, AREA_RECORD, STATUS_SINGLE_STEP, rip)?;
+    write_exception_record(uc, AREA_RECORD, code, rip)?;
     let dispatch: Vec<u8> = [
         rip,
         base,
@@ -171,7 +195,7 @@ fn start(uc: &mut Engine, rip: u64, flags: u64) -> Result<()> {
     for (register, value) in registers {
         uc.reg_write(register, value)?;
     }
-    dispatch_event(uc, rip, handler, establisher);
+    dispatch_event(uc, rip, code, handler, establisher);
     return Ok(());
 }
 
@@ -276,4 +300,127 @@ fn unwind(uc: &mut Engine) -> Result<()> {
     trap_flag_mut(uc).active = false;
     add_event(uc, EventKind::SingleStepUnwind, original_rip, target);
     return Ok(());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tracer::testing::{process, run, DATA, IMAGE, LEAVE, MODES, OUTSIDE};
+    use crate::windows::constants::STATUS_PRIVILEGED_INSTRUCTION;
+
+    const HANDLER: u64 = IMAGE + 0x800;
+    const FUNCTIONS: u64 = DATA + 0x100;
+    const UNWIND: u64 = DATA + 0x200;
+    #[rustfmt::skip]
+    const STEP: [u8; 16] = [
+        0x48, 0x89, 0xE5, // mov rbp, rsp
+        0x9C, // pushfq
+        0x81, 0x0C, 0x24, 0x00, 0x01, 0x00, 0x00, // or dword [rsp], 100h
+        0x9D, // popfq
+        0x90, 0x90, 0x90, 0x90,
+    ];
+
+    /// A process with `code` as a function that has rbp as its frame and
+    /// `handler` as its exception handler.
+    fn guarded(code: &[u8], handler: &[u8]) -> Engine {
+        let mut uc = process(&BIT64, code);
+        uc.mem_write(HANDLER, handler).unwrap();
+        let function = [0, 0x100, UNWIND - IMAGE];
+        // Version 1 with an exception handler, a prologue of 3 bytes, no
+        // unwind codes, frame register rbp.
+        let unwind = [0x0500_0309, HANDLER - IMAGE];
+        for (address, fields) in [(FUNCTIONS, &function[..]), (UNWIND, &unwind)] {
+            for (index, field) in fields.iter().enumerate() {
+                guest::write_u32(&mut uc, address + index as u64 * 4, *field).unwrap();
+            }
+        }
+        *trap_flag_mut(&mut uc) = TrapFlag::new(IMAGE, (FUNCTIONS - IMAGE, 12));
+        return uc;
+    }
+
+    #[test]
+    fn a_handler_that_continues_sees_one_single_step() {
+        #[rustfmt::skip]
+        let handler = [
+            0xFF, 0x04, 0x25, 0x00, 0x10, 0x40, 0x00, // inc dword [DATA]
+            0x41, 0x8B, 0x40, 0x44, // mov eax, [r8+44h]
+            0x89, 0x04, 0x25, 0x04, 0x10, 0x40, 0x00, // mov [DATA+4], eax
+            0x31, 0xC0, // xor eax, eax
+            0xC3, // ret
+        ];
+        for mode in MODES {
+            let mut uc = guarded(&[&STEP[..], &LEAVE].concat(), &handler);
+            assert_eq!(run(&mut uc, mode), (EventKind::ModuleExit, OUTSIDE));
+            assert_eq!(guest::read_u32(&uc, DATA).unwrap(), 1);
+            let flags = guest::read_u32(&uc, DATA + 4).unwrap();
+            assert_eq!(flags & TRAP_FLAG, 0);
+        }
+    }
+
+    #[test]
+    fn a_handler_sees_the_selectors_of_the_process() {
+        #[rustfmt::skip]
+        let handler = [
+            0x49, 0x8B, 0x40, 0x38, // mov rax, [r8+38h]
+            0x48, 0x89, 0x04, 0x25, 0x00, 0x10, 0x40, 0x00, // mov [DATA], rax
+            0x41, 0x8B, 0x40, 0x40, // mov eax, [r8+40h]
+            0x89, 0x04, 0x25, 0x08, 0x10, 0x40, 0x00, // mov [DATA+8], eax
+            0x31, 0xC0, // xor eax, eax
+            0xC3, // ret
+        ];
+        for mode in MODES {
+            let mut uc = guarded(&[&STEP[..], &LEAVE].concat(), &handler);
+            assert_eq!(run(&mut uc, mode), (EventKind::ModuleExit, OUTSIDE));
+            // cs, ds, es and fs, then gs and ss.
+            let seen = guest::read_u64(&uc, DATA).unwrap();
+            assert_eq!(seen, 0x0053_002B_002B_0033);
+            assert_eq!(guest::read_u32(&uc, DATA + 8).unwrap(), 0x002B_002B);
+        }
+    }
+
+    #[test]
+    fn a_privileged_instruction_goes_to_the_handler() {
+        // mov rbp, rsp; hlt
+        let code = [&[0x48, 0x89, 0xE5, 0xF4][..], &LEAVE].concat();
+        let halt = IMAGE + 3;
+        #[rustfmt::skip]
+        let handler = [
+            0x8B, 0x01, // mov eax, [rcx]
+            0x89, 0x04, 0x25, 0x00, 0x10, 0x40, 0x00, // mov [DATA], eax
+            0x48, 0x8B, 0x41, 0x10, // mov rax, [rcx+10h]
+            0x48, 0x89, 0x04, 0x25, 0x08, 0x10, 0x40, 0x00, // mov [DATA+8], rax
+            0x49, 0xFF, 0x80, 0xF8, 0x00, 0x00, 0x00, // inc qword [r8+0F8h]
+            0x31, 0xC0, // xor eax, eax
+            0xC3, // ret
+        ];
+        for mode in MODES {
+            let mut uc = guarded(&code, &handler);
+            assert_eq!(run(&mut uc, mode), (EventKind::ModuleExit, OUTSIDE));
+            let raised = guest::read_u32(&uc, DATA).unwrap();
+            assert_eq!(raised, STATUS_PRIVILEGED_INSTRUCTION);
+            assert_eq!(guest::read_u64(&uc, DATA + 8).unwrap(), halt);
+
+            let mut uc = process(&BIT64, &code);
+            let end = (EventKind::SingleStepUnsupported, halt);
+            assert_eq!(run(&mut uc, mode), end);
+        }
+    }
+
+    #[test]
+    fn a_handler_that_sets_the_trap_flag_keeps_stepping() {
+        #[rustfmt::skip]
+        let handler = [
+            0xFF, 0x04, 0x25, 0x00, 0x10, 0x40, 0x00, // inc dword [DATA]
+            0x83, 0x3C, 0x25, 0x00, 0x10, 0x40, 0x00, 0x03, // cmp dword [DATA], 3
+            0x73, 0x05, // jae done
+            0x41, 0x80, 0x48, 0x45, 0x01, // or byte [r8+45h], 1
+            0x31, 0xC0, // done: xor eax, eax
+            0xC3, // ret
+        ];
+        for mode in MODES {
+            let mut uc = guarded(&[&STEP[..], &LEAVE].concat(), &handler);
+            assert_eq!(run(&mut uc, mode), (EventKind::ModuleExit, OUTSIDE));
+            assert_eq!(guest::read_u32(&uc, DATA).unwrap(), 3);
+        }
+    }
 }

@@ -11,9 +11,24 @@ const SYSCALL_STUB_PREFIX: [u8; 4] = [0x4C, 0x8B, 0xD1, 0xB8];
 const SYSCALL_STUB_SUFFIX: [u8; 3] = [0x0F, 0x05, 0xC3];
 
 static LAYOUT: ProcessLayout = ProcessLayout {
+    teb_size: 0x2000,
     loader_length: 0x58,
+    peb_processors: 0xB8,
+    heap_flags: 0x70,
     peb_version: 0x118,
+    parameters_size: 0x450,
+    environment_size: 0x3F0,
 };
+
+/// Selectors of a 64-bit process, in the order of an exception context.
+pub const SELECTORS: [(Register, u16); 6] = [
+    (Register::Cs, 0x33),
+    (Register::Ds, 0x2B),
+    (Register::Es, 0x2B),
+    (Register::Fs, 0x53),
+    (Register::Gs, 0x2B),
+    (Register::Ss, 0x2B),
+];
 
 pub struct Bit64Modules;
 
@@ -42,6 +57,12 @@ pub fn setup<D>(uc: &mut Engine<D>, input: &SetupInput) -> Result<Environment> {
         &LAYOUT,
         false,
         |uc, _| {
+            for (register, selector) in SELECTORS {
+                // Loading these two would take their bases from a descriptor.
+                if !matches!(register, Register::Fs | Register::Gs) {
+                    uc.reg_write(register, selector.into())?;
+                }
+            }
             uc.reg_write(Register::GsBase, BIT64.teb_base)?;
             write_u16(uc, KUSER_SHARED_DATA_BASE + 0x26A, 9)?;
             return Ok(());

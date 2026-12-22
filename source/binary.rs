@@ -1,3 +1,5 @@
+use memchr::memmem::Finder;
+
 use crate::error::{error, Error, Result};
 
 fn out_of_bounds(offset: usize, size: usize) -> Error {
@@ -24,22 +26,14 @@ fn write_array<const N: usize>(data: &mut [u8], offset: usize, bytes: [u8; N]) -
     return Ok(());
 }
 
-fn find(data: &[u8], pattern: &[u8], from: usize) -> Option<usize> {
-    let mut offset = from;
-    while offset < data.len() {
-        let position = offset + data[offset..].iter().position(|byte| *byte == pattern[0])?;
-        if data[position..].starts_with(pattern) {
-            return Some(position);
-        }
-        offset = position + 1;
-    }
-    return None;
-}
-
+/// Every offset of `pattern`, also where two of them overlap.
 pub fn find_all(data: &[u8], pattern: &[u8]) -> Vec<usize> {
+    let finder = Finder::new(pattern);
     let mut found = Vec::new();
-    while let Some(position) = find(data, pattern, found.last().map_or(0, |last| last + 1)) {
-        found.push(position);
+    let mut start = 0;
+    while let Some(position) = finder.find(&data[start..]) {
+        found.push(start + position);
+        start += position + 1;
     }
     return found;
 }
@@ -109,4 +103,19 @@ pub fn write_u32(data: &mut [u8], offset: usize, value: u64) -> Result<()> {
 
 pub fn write_u64(data: &mut [u8], offset: usize, value: u64) -> Result<()> {
     return write_array(data, offset, encode_u64(value));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn patterns_are_found_everywhere() {
+        let data = b"abab--ab";
+        assert_eq!(find_all(data, b"ab"), [0, 2, 6]);
+        assert_eq!(find_all(data, b"b-"), [3]);
+        assert_eq!(find_all(b"\0\0\0\0\0", &[0; 4]), [0, 1]);
+        assert!(find_all(b"\0\0\0", &[0; 4]).is_empty());
+        assert!(find_all(b"", b"a").is_empty());
+    }
 }

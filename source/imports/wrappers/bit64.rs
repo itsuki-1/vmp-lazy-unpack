@@ -12,7 +12,8 @@ pub static PROFILE: Profile = Profile {
     scratch: &[Register::Rax, Register::R10, Register::R11],
     encoding_order: &ENCODING_ORDER,
     xmm_count: 16,
-    accumulator_load_length: None,
+    load_length: LONG_LENGTH as u64,
+    accumulator_load_length: LONG_LENGTH as u64,
     retarget,
 };
 

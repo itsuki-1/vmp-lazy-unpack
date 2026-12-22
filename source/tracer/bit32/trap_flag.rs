@@ -16,7 +16,8 @@ use crate::tracer::{
     add_event, map_step_area, read_register, restore_context, write_exception_record, Engine,
     Platform,
 };
-use crate::windows::constants::{STATUS_SINGLE_STEP, STATUS_UNWIND};
+use crate::windows::constants::{STATUS_ACCESS_VIOLATION, STATUS_SINGLE_STEP, STATUS_UNWIND};
+use crate::x86::{TRAP_FLAG, WOW64_CODE_SELECTOR};
 
 const CONTEXT_REGISTERS: [(&str, Register, usize); 22] = [
     ("edi", Register::Edi, 0x9C),
@@ -42,6 +43,8 @@ const CONTEXT_REGISTERS: [(&str, Register, usize); 22] = [
     ("dr6", Register::Dr6, 20),
     ("dr7", Register::Dr7, 24),
 ];
+/// The bits of dr7 that turn on the four breakpoints.
+const ENABLED_BREAKPOINTS: u64 = 0xFF;
 const CONTEXT_SIZE: usize = 0x2CC;
 const AREA_CONTEXT: u64 = BIT32.step_area + 0x1000;
 const AREA_RECORD: u64 = BIT32.step_area + 0x2000;
@@ -90,6 +93,7 @@ impl Walk {
 struct Dispatch {
     walk: Walk,
     original: Vec<u8>,
+    code: u64,
     ip: u64,
     sp: u64,
 }
@@ -127,8 +131,19 @@ fn flag_mut<'a>(uc: &'a mut Engine) -> &'a mut TrapFlag {
 fn save_context(uc: &mut Engine, address: u64) -> Result<Vec<u8>> {
     let mut data = vec![0u8; CONTEXT_SIZE];
     binary::write_u32(&mut data, 0, 0x1_0017)?;
+    let breakpoints = uc.reg_read(Register::Dr7)? & ENABLED_BREAKPOINTS != 0;
     for (_, register, offset) in CONTEXT_REGISTERS {
-        binary::write_u32(&mut data, offset, uc.reg_read(register)?)?;
+        let value = uc.reg_read(register)?;
+        let shown = match register {
+            // Windows clears the trap flag before it calls a handler, so one
+            // that just continues is not stepped again.
+            Register::Eflags => value & !TRAP_FLAG,
+            // Without a breakpoint it shows zeroes, not what the processor
+            // starts with.
+            Register::Dr6 | Register::Dr7 if !breakpoints => 0,
+            _ => value,
+        };
+        binary::write_u32(&mut data, offset, shown)?;
     }
     uc.mem_write(address, &data)?;
     return Ok(data);
@@ -139,18 +154,43 @@ pub fn interrupt(uc: &mut Engine, number: u32) {
     let Some((ip, _)) = single_step_trap(uc, number, active) else {
         return;
     };
-    if let Err(failure) = start(uc, ip) {
+    if let Err(failure) = start(uc, STATUS_SINGLE_STEP, ip) {
         unsupported(uc, failure.0);
     }
 }
 
-fn start(uc: &mut Engine, ip: u64) -> Result<()> {
+/// Raises the exception `code` for the instruction at `ip`.
+pub fn raise(uc: &mut Engine, code: u64, ip: u64) {
+    if flag(uc).active {
+        unsupported(uc, "nested 32 bit exception".to_string());
+        return;
+    }
+    // The context has to show the instruction, which may have passed already.
+    let raised = uc
+        .reg_write(Register::Eip, ip)
+        .map_err(Into::into)
+        .and_then(|_| start(uc, code, ip));
+    if let Err(failure) = raised {
+        unsupported(uc, failure.0);
+    }
+}
+
+fn start(uc: &mut Engine, code: u64, ip: u64) -> Result<()> {
+    if uc.reg_read(Register::Cs)? == WOW64_CODE_SELECTOR {
+        return Err(error("exception in 64 bit code of a 32 bit process"));
+    }
     release_monitor(uc);
     map_step_area(uc, Permission::ALL)?;
     let sp = uc.reg_read(Register::Esp)?;
     let saved = uc.context_save();
     let original = save_context(uc, AREA_CONTEXT)?;
-    write_exception_record(uc, AREA_RECORD, STATUS_SINGLE_STEP, ip)?;
+    write_exception_record(uc, AREA_RECORD, code, ip)?;
+    if code == STATUS_ACCESS_VIOLATION {
+        // Two parameters: a read, of an address the processor does not tell.
+        for (offset, value) in [(16, 2), (20, 0), (24, 0xFFFF_FFFF)] {
+            guest::write_u32(uc, AREA_RECORD + offset, value)?;
+        }
+    }
     guest::write_u32(uc, AREA_DISPATCHER, 0)?;
     let frame = guest::read_u32(uc, BIT32.teb_base)?;
     let monitor = uc.add_block_hook(1, 0, |uc: &mut Engine, address, _| {
@@ -165,6 +205,7 @@ fn start(uc: &mut Engine, ip: u64) -> Result<()> {
             ..Walk::default()
         },
         original,
+        code,
         ip,
         sp,
     };
@@ -195,10 +236,11 @@ fn invoke(
 }
 
 fn dispatch(uc: &mut Engine) -> Result<()> {
-    let walk = &flag(uc).dispatch.walk;
-    let frame = walk.frame;
+    let Dispatch { walk, code, .. } = &flag(uc).dispatch;
+    let (frame, code) = (walk.frame, *code);
     if frame == END_OF_CHAIN {
-        return Err(error("unhandled 32 bit single step"));
+        let message = format!("unhandled 32 bit exception 0x{:X}", code);
+        return Err(error(message));
     }
     let (next, handler) = walk.next_handler(uc)?;
     flag_mut(uc).dispatch.walk.visit(next);
@@ -215,7 +257,7 @@ fn dispatch(uc: &mut Engine) -> Result<()> {
         AREA_RETURN,
         sp.wrapping_sub(0x100),
     )?;
-    dispatch_event(uc, ip, handler, frame);
+    dispatch_event(uc, ip, code, handler, frame);
     return Ok(());
 }
 
@@ -391,4 +433,186 @@ fn advance_unwind(uc: &mut Engine) -> Result<()> {
         UNWIND_RETURN,
         sp.wrapping_sub(0x114),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tracer::testing::{in_long_mode, process, run, DATA, IMAGE, LEAVE, MODES, OUTSIDE};
+    use crate::windows::constants::{STATUS_ILLEGAL_INSTRUCTION, STATUS_PRIVILEGED_INSTRUCTION};
+
+    const HANDLER: u64 = IMAGE + 0x800;
+    /// Where the code given to `guarded` starts.
+    const GUARDED: u64 = IMAGE + 0x13;
+    #[rustfmt::skip]
+    const STEP: [u8; 13] = [
+        0x9C, // pushfd
+        0x81, 0x0C, 0x24, 0x00, 0x01, 0x00, 0x00, // or dword [esp], 100h
+        0x9D, // popfd
+        0x90, 0x90, 0x90, 0x90,
+    ];
+
+    /// Installs `HANDLER`, runs `code` and removes the handler again.
+    fn guarded(code: &[u8]) -> Vec<u8> {
+        #[rustfmt::skip]
+        let install = [
+            0x68, 0x00, 0x08, 0x40, 0x00, // push HANDLER
+            0x64, 0xFF, 0x35, 0x00, 0x00, 0x00, 0x00, // push dword fs:[0]
+            0x64, 0x89, 0x25, 0x00, 0x00, 0x00, 0x00, // mov fs:[0], esp
+        ];
+        #[rustfmt::skip]
+        let remove = [
+            0x64, 0x8F, 0x05, 0x00, 0x00, 0x00, 0x00, // pop dword fs:[0]
+            0x83, 0xC4, 0x04, // add esp, 4
+        ];
+        return [&install, code, &remove, &LEAVE].concat();
+    }
+
+    #[test]
+    fn a_handler_that_continues_sees_one_single_step() {
+        #[rustfmt::skip]
+        let handler = [
+            0xFF, 0x05, 0x00, 0x10, 0x40, 0x00, // inc dword [DATA]
+            0x8B, 0x44, 0x24, 0x0C, // mov eax, [esp+0Ch]
+            0x8B, 0x80, 0xC0, 0x00, 0x00, 0x00, // mov eax, [eax+0C0h]
+            0xA3, 0x04, 0x10, 0x40, 0x00, // mov [DATA+4], eax
+            0x31, 0xC0, // xor eax, eax
+            0xC3, // ret
+        ];
+        for mode in MODES {
+            let mut uc = process(&BIT32, &guarded(&STEP));
+            uc.mem_write(HANDLER, &handler).unwrap();
+            assert_eq!(run(&mut uc, mode), (EventKind::ModuleExit, OUTSIDE));
+            assert_eq!(guest::read_u32(&uc, DATA).unwrap(), 1);
+            let flags = guest::read_u32(&uc, DATA + 4).unwrap();
+            assert_eq!(flags & TRAP_FLAG, 0);
+        }
+    }
+
+    /// Stores the code and the address of the exception and the address in
+    /// the context at `DATA`, and goes on two bytes later.
+    #[rustfmt::skip]
+    const SKIP: [u8; 44] = [
+        0x8B, 0x44, 0x24, 0x04, // mov eax, [esp+4]
+        0x8B, 0x08, // mov ecx, [eax]
+        0x89, 0x0D, 0x00, 0x10, 0x40, 0x00, // mov [DATA], ecx
+        0x8B, 0x48, 0x0C, // mov ecx, [eax+0Ch]
+        0x89, 0x0D, 0x04, 0x10, 0x40, 0x00, // mov [DATA+4], ecx
+        0x8B, 0x44, 0x24, 0x0C, // mov eax, [esp+0Ch]
+        0x8B, 0x88, 0xB8, 0x00, 0x00, 0x00, // mov ecx, [eax+0B8h]
+        0x89, 0x0D, 0x08, 0x10, 0x40, 0x00, // mov [DATA+8], ecx
+        0x83, 0x80, 0xB8, 0x00, 0x00, 0x00, 0x02, // add dword [eax+0B8h], 2
+    ];
+
+    #[test]
+    fn instructions_32_bit_code_may_not_execute_go_to_its_handler() {
+        for (instruction, code) in [
+            ([0xCD, 0x2E], STATUS_ACCESS_VIOLATION),       // int 2Eh
+            ([0x0F, 0x05], STATUS_ILLEGAL_INSTRUCTION),    // syscall
+            ([0xF4, 0x90], STATUS_PRIVILEGED_INSTRUCTION), // hlt; nop
+        ] {
+            for mode in MODES {
+                let mut uc = process(&BIT32, &guarded(&instruction));
+                // xor eax, eax; ret
+                let handler = [&SKIP[..], &[0x31, 0xC0, 0xC3]].concat();
+                uc.mem_write(HANDLER, &handler).unwrap();
+                uc.reg_write(Register::Esi, 0x1234).unwrap();
+                assert_eq!(run(&mut uc, mode), (EventKind::ModuleExit, OUTSIDE));
+                let seen = [0, 4, 8].map(|offset| guest::read_u32(&uc, DATA + offset).unwrap());
+                assert_eq!(seen, [code, GUARDED, GUARDED]);
+                assert_eq!(read_register(&uc, Register::Esi), 0x1234);
+            }
+        }
+    }
+
+    #[test]
+    fn int_2e_is_an_access_violation_without_an_address() {
+        // As measured on Windows 11: a read of 0xFFFFFFFF.
+        #[rustfmt::skip]
+        let handler = [
+            0x8B, 0x74, 0x24, 0x04, // mov esi, [esp+4]
+            0x83, 0xC6, 0x10, // add esi, 10h
+            0xBF, 0x00, 0x10, 0x40, 0x00, // mov edi, DATA
+            0xA5, 0xA5, 0xA5, // movsd; movsd; movsd
+            0x8B, 0x44, 0x24, 0x0C, // mov eax, [esp+0Ch]
+            0x83, 0x80, 0xB8, 0x00, 0x00, 0x00, 0x02, // add dword [eax+0B8h], 2
+            0x31, 0xC0, // xor eax, eax
+            0xC3, // ret
+        ];
+        for mode in MODES {
+            let mut uc = process(&BIT32, &guarded(&[0xCD, 0x2E]));
+            uc.mem_write(HANDLER, &handler).unwrap();
+            assert_eq!(run(&mut uc, mode), (EventKind::ModuleExit, OUTSIDE));
+            let seen = [0, 4, 8].map(|offset| guest::read_u32(&uc, DATA + offset).unwrap());
+            assert_eq!(seen, [2, 0, 0xFFFF_FFFF]);
+        }
+    }
+
+    #[test]
+    fn debug_registers_are_zero_until_the_program_sets_a_breakpoint() {
+        #[rustfmt::skip]
+        let handler = [
+            0x8B, 0x44, 0x24, 0x0C, // mov eax, [esp+0Ch]
+            0x8B, 0x0D, 0x00, 0x10, 0x40, 0x00, // mov ecx, [DATA]
+            0x8B, 0x50, 0x14, // mov edx, [eax+14h]
+            0x89, 0x14, 0xCD, 0x08, 0x10, 0x40, 0x00, // mov [ecx*8+DATA+8], edx
+            0x8B, 0x50, 0x18, // mov edx, [eax+18h]
+            0x89, 0x14, 0xCD, 0x0C, 0x10, 0x40, 0x00, // mov [ecx*8+DATA+0Ch], edx
+            0xFF, 0x05, 0x00, 0x10, 0x40, 0x00, // inc dword [DATA]
+            0xC7, 0x40, 0x18, 0x01, 0x00, 0x00, 0x00, // mov dword [eax+18h], 1
+            0x83, 0x80, 0xB8, 0x00, 0x00, 0x00, 0x02, // add dword [eax+0B8h], 2
+            0x31, 0xC0, // xor eax, eax
+            0xC3, // ret
+        ];
+        for mode in MODES {
+            // int 2Eh; int 2Eh
+            let mut uc = process(&BIT32, &guarded(&[0xCD, 0x2E, 0xCD, 0x2E]));
+            uc.mem_write(HANDLER, &handler).unwrap();
+            assert_eq!(run(&mut uc, mode), (EventKind::ModuleExit, OUTSIDE));
+            let seen = [8, 12, 20].map(|offset| guest::read_u32(&uc, DATA + offset).unwrap());
+            assert_eq!(seen, [0, 0, 1]);
+        }
+    }
+
+    #[test]
+    fn an_exception_in_64_bit_code_ends_the_run() {
+        let program = in_long_mode(&[0xF4]);
+        let halt = program.iter().position(|byte| *byte == 0xF4).unwrap();
+        for mode in MODES {
+            let mut uc = process(&BIT32, &guarded(&program));
+            let end = (EventKind::SingleStepUnsupported, GUARDED + halt as u64);
+            assert_eq!(run(&mut uc, mode), end);
+        }
+    }
+
+    #[test]
+    fn an_exception_without_a_handler_ends_the_run_where_it_was_raised() {
+        for mode in MODES {
+            let mut uc = process(&BIT32, &[0x90, 0xCD, 0x2E]);
+            let end = (EventKind::SingleStepUnsupported, IMAGE + 1);
+            assert_eq!(run(&mut uc, mode), end);
+            let details = &uc.data().stop_reason().unwrap().details;
+            assert_eq!(details["error"], "unhandled 32 bit exception 0xC0000005");
+        }
+    }
+
+    #[test]
+    fn a_handler_that_sets_the_trap_flag_keeps_stepping() {
+        #[rustfmt::skip]
+        let handler = [
+            0xFF, 0x05, 0x00, 0x10, 0x40, 0x00, // inc dword [DATA]
+            0x83, 0x3D, 0x00, 0x10, 0x40, 0x00, 0x03, // cmp dword [DATA], 3
+            0x73, 0x0B, // jae done
+            0x8B, 0x44, 0x24, 0x0C, // mov eax, [esp+0Ch]
+            0x80, 0x88, 0xC1, 0x00, 0x00, 0x00, 0x01, // or byte [eax+0C1h], 1
+            0x31, 0xC0, // done: xor eax, eax
+            0xC3, // ret
+        ];
+        for mode in MODES {
+            let mut uc = process(&BIT32, &guarded(&STEP));
+            uc.mem_write(HANDLER, &handler).unwrap();
+            assert_eq!(run(&mut uc, mode), (EventKind::ModuleExit, OUTSIDE));
+            assert_eq!(guest::read_u32(&uc, DATA).unwrap(), 3);
+        }
+    }
 }

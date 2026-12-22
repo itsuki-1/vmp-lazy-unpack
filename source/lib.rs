@@ -10,7 +10,11 @@ pub mod log;
 pub mod metadata;
 pub mod pe;
 pub mod report;
+pub mod resources;
 pub mod run;
+#[cfg(test)]
+mod testing;
 pub mod tracer;
+pub mod vector;
 pub mod windows;
 pub mod x86;

@@ -1,5 +1,6 @@
 pub mod bit32;
 pub mod bit64;
+pub mod bootstrap;
 mod rebuild;
 pub mod static_only;
 pub mod wrappers;
@@ -18,6 +19,7 @@ use crate::error::{error, Result};
 use crate::log::console;
 use crate::pe::Pe;
 use crate::report::Hex;
+use crate::windows::normalize_module_name;
 
 pub use rebuild::reconstruct_imports;
 
@@ -54,7 +56,7 @@ impl fmt::Display for Symbol {
 
 impl Symbol {
     pub fn key(&self, module: &str) -> ImportKey {
-        return (module.to_lowercase(), self.clone());
+        return (normalize_module_name(module), self.clone());
     }
 }
 
@@ -120,6 +122,16 @@ pub struct EncodedImports {
     pub imports: Vec<EncodedImport>,
 }
 
+/// A function of the protector that does the work of an import. The calls that
+/// a program makes of the import lead to it instead.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StandIn {
+    pub function_rva: u64,
+    pub key: ImportKey,
+    /// Address of the import itself in the emulated process.
+    pub emu_address: u64,
+}
+
 #[derive(Clone, Debug)]
 pub struct ImportReport {
     pub image_base: u64,
@@ -127,6 +139,7 @@ pub struct ImportReport {
     pub resolved_imports: Vec<ImportRecord>,
     pub recovered_iat: Vec<ImportRecord>,
     pub encoded_imports: Vec<EncodedImport>,
+    pub stand_ins: Vec<StandIn>,
 }
 
 #[derive(Clone, Debug)]
@@ -163,6 +176,15 @@ impl Patch {
     }
 }
 
+/// A protected call or jump that could not be replaced.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnresolvedCall {
+    pub rva: u64,
+    /// The function in the image it leads to, if it does not lead to an
+    /// import. The protector does this with some functions of its own.
+    pub target_rva: Option<u64>,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub enum Exceptions {
     Cleared,
@@ -188,6 +210,22 @@ pub struct Reconstruction {
     pub plain_slot_patches: Vec<SlotPatch>,
     pub encoded_slot_patches: Vec<SlotPatch>,
     pub wrapper_imports: Vec<WrapperImport>,
+    pub unresolved_calls: Vec<UnresolvedCall>,
+}
+
+impl Reconstruction {
+    /// For a dump whose imports were left as they are.
+    pub fn none() -> Reconstruction {
+        return Reconstruction {
+            exceptions: Exceptions::Repaired { dropped: 0 },
+            import_count: 0,
+            patches: Vec::new(),
+            plain_slot_patches: Vec::new(),
+            encoded_slot_patches: Vec::new(),
+            wrapper_imports: Vec::new(),
+            unresolved_calls: Vec::new(),
+        };
+    }
 }
 
 pub struct SlotMap<V> {
@@ -256,8 +294,7 @@ pub struct Redirect<'a> {
 
 pub struct Backend {
     pub arch: &'static Arch,
-    pub minimum_instruction_length: usize,
-    pub is_candidate: fn(&[u8], usize) -> bool,
+    pub next_candidate: fn(&[u8], usize) -> Option<usize>,
     pub memory_target: fn(&Instruction) -> Option<u64>,
     pub encode_reference: fn(&Instruction, u64) -> Result<[u8; 4]>,
     pub encode_thunk: fn(u64, u64) -> Result<[u8; 6]>,
@@ -286,7 +323,8 @@ struct ImportEntry {
     symbol: Symbol,
     iat_rva: Hex,
     iat_va: Hex,
-    runtime_address: Hex,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    runtime_address: Option<Hex>,
 }
 
 pub struct Entries<V>(pub Vec<(String, V)>);
@@ -298,9 +336,44 @@ impl<V: Serialize> Serialize for Entries<V> {
 }
 
 #[derive(Serialize)]
+pub struct EntryPoint {
+    original_rva: Option<Hex>,
+    packer_rva: Hex,
+}
+
+impl EntryPoint {
+    pub fn new(original: Option<u32>, packer: u32) -> EntryPoint {
+        return EntryPoint {
+            original_rva: original.map(|rva| Hex(rva.into())),
+            packer_rva: Hex(packer.into()),
+        };
+    }
+}
+
+#[derive(Serialize)]
+struct UnresolvedEntry {
+    rva: Hex,
+    target_rva: Option<Hex>,
+}
+
+fn unresolved_entries(reconstruction: &Reconstruction) -> Vec<UnresolvedEntry> {
+    return reconstruction
+        .unresolved_calls
+        .iter()
+        .map(|call| UnresolvedEntry {
+            rva: Hex(call.rva),
+            target_rva: call.target_rva.map(Hex),
+        })
+        .collect();
+}
+
+#[derive(Serialize)]
 pub struct ImportMetadata {
     image_base: Hex,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub entry_point: Option<EntryPoint>,
     imports: Entries<Vec<ImportEntry>>,
+    unresolved_calls: Vec<UnresolvedEntry>,
 }
 
 fn add_address(addresses: &mut HashMap<ImportKey, Vec<u64>>, key: ImportKey, emu_address: u64) {
@@ -365,17 +438,38 @@ pub fn import_address_metadata(
                 symbol: key.1,
                 iat_rva: Hex(item.rva),
                 iat_va: Hex(item.address),
-                runtime_address: Hex(runtime_address),
+                runtime_address: Some(Hex(runtime_address)),
             });
         }
     }
     return Ok(ImportMetadata {
         image_base: Hex(base),
+        entry_point: None,
         imports: Entries(modules),
+        unresolved_calls: unresolved_entries(reconstruction),
     });
 }
 
-pub fn console_reconstruction(reconstruction: &Reconstruction) {
+/// Lists the imports of an image that was never protected.
+pub fn plain_import_metadata(pe: &Pe) -> Result<ImportMetadata> {
+    let modules = pe.imports()?.into_iter().map(|descriptor| {
+        let entries = descriptor.imports.into_iter().map(|item| ImportEntry {
+            symbol: item.symbol,
+            iat_rva: Hex(item.rva),
+            iat_va: Hex(item.address),
+            runtime_address: None,
+        });
+        return (descriptor.dll, entries.collect());
+    });
+    return Ok(ImportMetadata {
+        image_base: Hex(pe.optional_header.image_base),
+        entry_point: None,
+        imports: Entries(modules.collect()),
+        unresolved_calls: Vec::new(),
+    });
+}
+
+fn summary(reconstruction: &Reconstruction) -> Vec<String> {
     let count = |mnemonic: Mnemonic| {
         reconstruction
             .patches
@@ -383,11 +477,73 @@ pub fn console_reconstruction(reconstruction: &Reconstruction) {
             .filter(|patch| patch.is_wrapper() && patch.mnemonic == mnemonic)
             .count()
     };
-    console(&format!("{} iat entries", reconstruction.import_count));
-    console(&format!(
+    let mut replaced = format!(
         "{} calls {} jumps",
         count(Mnemonic::Call),
         count(Mnemonic::Jmp)
-    ));
-    console(&format!("{} resolutions", reconstruction.patches.len()));
+    );
+    let loads = count(Mnemonic::Mov);
+    if loads != 0 {
+        replaced.push_str(&format!(" {} loads", loads));
+    }
+    let mut lines = vec![
+        format!("{} iat entries", reconstruction.import_count),
+        replaced,
+        format!("{} resolutions", reconstruction.patches.len()),
+    ];
+    let unresolved = reconstruction.unresolved_calls.len();
+    if unresolved != 0 {
+        lines.push(format!("{} protected calls unresolved", unresolved));
+    }
+    return lines;
+}
+
+pub fn console_reconstruction(reconstruction: &Reconstruction) {
+    for line in summary(reconstruction) {
+        console(&line);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::arch::BIT64;
+    use crate::testing::{symbol, PeBuilder, DATA};
+    use crate::windows::collect_imports;
+
+    #[test]
+    fn a_library_without_an_extension_is_rebuilt() {
+        for arch in [&BIT64, &BIT32] {
+            let address = 0x7004_0000u64;
+            let mut builder = PeBuilder::new(arch);
+            let slot_rva = builder.section(".data", DATA, &address.to_le_bytes());
+            builder.imports(true, &[("KERNEL32", &["Sleep"])]);
+            let pe = Pe::parse(builder.build()).unwrap();
+            let image_base = pe.optional_header.image_base;
+            let bootstrap_iat = collect_imports(&pe)
+                .unwrap()
+                .iter()
+                .map(|(slot, key)| ImportRecord::from_key(key, slot - image_base, Some(address)))
+                .collect();
+            let report = ImportReport {
+                image_base,
+                bootstrap_iat,
+                resolved_imports: vec![ImportRecord {
+                    module: "kernel32.dll".to_string(),
+                    symbol: symbol("Sleep"),
+                    slot_rva,
+                    emu_address: Some(address),
+                }],
+                recovered_iat: Vec::new(),
+                encoded_imports: Vec::new(),
+                stand_ins: Vec::new(),
+            };
+            let ranges = [(slot_rva, slot_rva + 0x1000)];
+            let (rebuilt, reconstruction) =
+                reconstruct_imports(backend_for(arch), pe, &report, &ranges, None).unwrap();
+            assert_eq!(rebuilt.imports().unwrap()[0].dll, "KERNEL32");
+            assert_eq!(reconstruction.import_count, 1);
+            assert!(import_address_metadata(&rebuilt, &report, &reconstruction).is_ok());
+        }
+    }
 }

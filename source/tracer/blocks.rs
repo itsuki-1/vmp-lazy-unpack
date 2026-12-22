@@ -7,7 +7,9 @@ use crate::error::Result;
 use crate::guest::read_ptr;
 use crate::imports::ImportTarget;
 use crate::report::{hex, to_object, EventKind};
-use crate::tracer::{add_event, bit32, bit64, fail, merge, read_register, stop, Engine, Platform};
+use crate::tracer::{
+    add_event, bit32, bit64, fail, loader, merge, read_register, stand_ins, stop, Engine, Platform,
+};
 use crate::windows::PAGE_SIZE;
 use crate::x86::{DIRECTION_FLAG, REP_MOVSB, TRAP_FLAG, WOW64_CODE_SELECTOR};
 
@@ -68,10 +70,22 @@ pub fn on_block(uc: &mut Engine, address: u64) {
         return;
     }
     if let Some(target) = uc.data().imports.targets.get(&address).cloned() {
-        emulate_stub(uc, address, &target);
+        if !stand_ins::observe(uc, address, &target) {
+            emulate_stub(uc, address, &target);
+        }
+        return;
+    }
+    if address == uc.data().arch.return_sentinel {
+        // The entry point returned, which ends the thread and the process.
+        let exit_code = read_register(uc, uc.data().arch.ax) & 0xFFFF_FFFF;
+        let details = to_object(json!({ "exit_code": exit_code }));
+        stop(uc, EventKind::ProcessExit, address, details);
         return;
     }
     if !uc.data().in_module(address) {
+        if loader::follow(uc, address) {
+            return;
+        }
         stop(
             uc,
             EventKind::ModuleExit,
@@ -181,15 +195,22 @@ fn emulate_stub(uc: &mut Engine, address: u64, target: &ImportTarget) {
             return;
         }
     };
-    let result = reply.result.value();
+    // Once the dump is taken, a call nobody models may fail instead of ending
+    // what is still looked for. A 32-bit one would leave its arguments on the
+    // stack.
+    let failing = uc.data().is_dumped()
+        && arch.bits == 64
+        && matches!(reply.result, ApiResult::Unsupported);
+    let result = reply.result.value().or(failing.then_some(0));
+    let action = if failing { "failed" } else { "stub" };
     let mut base = to_object(
-        json!({ "import_name": label, "target": address, "action": "stub", "transfer": "block_entry" }),
+        json!({ "import_name": label, "target": address, "action": action, "transfer": "block_entry" }),
     );
     let Some(result) = result else {
-        let kind = if let ApiResult::HardError = reply.result {
-            EventKind::GuestHardError
-        } else {
-            EventKind::UnknownImport
+        let kind = match reply.result {
+            ApiResult::HardError => EventKind::GuestHardError,
+            ApiResult::Exit => EventKind::ProcessExit,
+            _ => EventKind::UnknownImport,
         };
         stop(uc, kind, address, merge(base, reply.details));
         return;

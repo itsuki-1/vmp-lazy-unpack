@@ -20,6 +20,88 @@ use crate::pe::Pe;
 use crate::windows::{system32_path, NTDLL};
 use crate::x86::decode_all;
 
+/// What version 6.0 of the common controls exports and version 5.82 lacks. A
+/// catalog is made from the system directory, which has 5.82, while programs get
+/// 6.0 through their manifest. The ordinals are those of 6.0 but for the last
+/// eight names: 5.82 uses theirs for other functions, and they differ between
+/// 32-bit and 64-bit, so programs import these by name and any free one will do.
+const COMMON_CONTROLS_6: [(&str, u64); 31] = [
+    ("DrawSizeBox", 200),
+    ("DrawScrollBar", 201),
+    ("SizeBoxHwnd", 202),
+    ("ScrollBar_MouseMove", 203),
+    ("ScrollBar_Menu", 204),
+    ("HandleScrollCmd", 205),
+    ("DetachScrollBars", 206),
+    ("AttachScrollBars", 207),
+    ("CCSetScrollInfo", 208),
+    ("CCGetScrollInfo", 209),
+    ("CCEnableScrollBar", 210),
+    ("DSA_Clone", 343),
+    ("TaskDialog", 344),
+    ("TaskDialogIndirect", 345),
+    ("DSA_Sort", 346),
+    ("DPA_GetSize", 347),
+    ("DSA_GetSize", 348),
+    ("TaskDialogInternal", 349),
+    ("LoadIconMetric", 380),
+    ("LoadIconWithScaleDown", 381),
+    ("QuerySystemGestureStatus", 394),
+    ("GetWindowSubclass", 411),
+    ("PropertySheetInternalW", 423),
+    ("DllInstall", 424),
+    ("DrawShadowText", 425),
+    ("HIMAGELIST_QueryInterface", 426),
+    ("ImageList_CoCreateInstance", 427),
+    ("ImageList_DestroyShared", 428),
+    ("ImageList_ReadEx", 429),
+    ("ImageList_Resize", 430),
+    ("ImageList_WriteEx", 431),
+];
+const COMMON_CONTROLS_6_UNNAMED: [u64; 6] = [165, 174, 391, 392, 393, 395];
+
+/// What Windows 11 has under \KnownDlls and never looks for in the folder of
+/// the program.
+const KNOWN_LIBRARIES: [&str; 37] = [
+    "advapi32.dll",
+    "bcryptprimitives.dll",
+    "clbcatq.dll",
+    "combase.dll",
+    "comctl32.dll",
+    "comdlg32.dll",
+    "coml2.dll",
+    "crypt32.dll",
+    "difxapi.dll",
+    "gdi32.dll",
+    "gdi32full.dll",
+    "gdiplus.dll",
+    "imagehlp.dll",
+    "imm32.dll",
+    "kernel32.dll",
+    "kernelbase.dll",
+    "msctf.dll",
+    "msvcp_win.dll",
+    "msvcrt.dll",
+    "normaliz.dll",
+    "nsi.dll",
+    "ntdll.dll",
+    "ole32.dll",
+    "oleaut32.dll",
+    "psapi.dll",
+    "rpcrt4.dll",
+    "sechost.dll",
+    "setupapi.dll",
+    "shcore.dll",
+    "shell32.dll",
+    "shlwapi.dll",
+    "ucrtbase.dll",
+    "user32.dll",
+    "win32u.dll",
+    "wintrust.dll",
+    "wldap32.dll",
+    "ws2_32.dll",
+];
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ExportRecord {
     pub name: Option<String>,
@@ -234,6 +316,14 @@ pub fn parse_api_set(data: &[u8]) -> Result<BTreeMap<String, String>> {
     return Ok(result);
 }
 
+/// An API set name without its revision, the number after the last hyphen.
+fn api_set_contract(name: &str) -> Option<&str> {
+    let (contract, revision) = name.strip_suffix(".dll")?.rsplit_once('-')?;
+    let known_prefix = contract.starts_with("api-") || contract.starts_with("ext-");
+    let numbered = !revision.is_empty() && revision.bytes().all(|byte| byte.is_ascii_digit());
+    return (known_prefix && numbered).then_some(contract);
+}
+
 pub fn system_dll_dir(arch: &Arch) -> Result<PathBuf> {
     let root = PathBuf::from(env::var_os("SystemRoot").ok_or_else(|| error("systemroot not set"))?);
     if arch.bits == 32 {
@@ -401,8 +491,8 @@ fn capture(output: &Path, arch: &'static Arch) -> Result<()> {
     return catalog.write();
 }
 
-fn is_dll_image(path: &Path) -> bool {
-    let headers = || -> Result<(u16, u32, u16)> {
+fn is_dll_image(path: &Path, arch: &Arch) -> bool {
+    let headers = || -> Result<(u16, u32, u16, u16)> {
         let mut file = File::open(path)?;
         let mut dos = [0u8; size_of::<ImageDosHeader>()];
         file.read_exact(&mut dos)?;
@@ -412,12 +502,42 @@ fn is_dll_image(path: &Path) -> bool {
         Ok((
             read_u16(&dos, 0)?,
             read_u32(&nt, 0)?,
+            read_u16(&nt, 4)?,
             read_u16(&nt, nt.len() - 2)?,
         ))
     };
-    headers().is_ok_and(|(dos, nt, flags)| {
-        dos == IMAGE_DOS_SIGNATURE && nt == IMAGE_NT_SIGNATURE && flags & IMAGE_FILE_DLL.0 != 0
+    headers().is_ok_and(|(dos, nt, machine, flags)| {
+        dos == IMAGE_DOS_SIGNATURE
+            && nt == IMAGE_NT_SIGNATURE
+            && machine == arch.machine
+            && flags & IMAGE_FILE_DLL.0 != 0
     })
+}
+
+/// Adds the exports of common controls 6.0 to those of 5.82.
+fn add_common_controls_6(modules: &mut BTreeMap<String, Vec<ExportRecord>>) {
+    let Some(exports) = modules.get_mut("comctl32.dll") else {
+        return;
+    };
+    let named = COMMON_CONTROLS_6
+        .iter()
+        .map(|&(name, ordinal)| (Some(name.to_string()), ordinal));
+    let unnamed = COMMON_CONTROLS_6_UNNAMED
+        .iter()
+        .map(|&ordinal| (None, ordinal));
+    for (name, ordinal) in named.chain(unnamed) {
+        if name.is_some() && exports.iter().any(|record| record.name == name) {
+            continue;
+        }
+        match exports.iter_mut().find(|record| record.ordinal == ordinal) {
+            Some(record) => record.name = record.name.take().or(name),
+            None => exports.push(ExportRecord {
+                name,
+                ordinal,
+                syscall: None,
+            }),
+        }
+    }
 }
 
 fn override_ntdll_syscalls(
@@ -448,9 +568,39 @@ fn override_ntdll_syscalls(
 }
 
 impl Catalog {
+    #[cfg(test)]
+    pub fn empty(arch: &'static Arch) -> Catalog {
+        return Catalog {
+            directory: PathBuf::new(),
+            arch,
+            windows: WindowsVersion {
+                major: 10,
+                minor: 0,
+                build: 26200,
+                platform_id: 2,
+                service_pack_major: 0,
+                service_pack_minor: 0,
+                product_type: 1,
+                suite_mask: 0x100,
+            },
+            modules: BTreeMap::new(),
+            local_modules: BTreeMap::new(),
+            api_sets: BTreeMap::new(),
+            ntdll_bytes: Rc::new(Vec::new()),
+            machine: arch.machine,
+            declared_wow64: Some(true),
+        };
+    }
+
     pub fn open(project_root: &Path, arch: &'static Arch) -> Result<Catalog> {
+        // A copied program finds a catalog copied with it.
+        let program = env::current_exe().ok();
+        let beside = program.as_deref().and_then(Path::parent);
+        let mut roots = vec![env::current_dir()?];
+        roots.extend(beside.map(Path::to_path_buf));
+        roots.push(project_root.to_path_buf());
         let mut found = None;
-        for root in [env::current_dir()?, project_root.to_path_buf()] {
+        for root in roots {
             let directory = root.join("catalog");
             let has_json = directory.join(catalog_json_name(arch)).is_file();
             let has_ntdll = directory.join(ntdll_name(arch)).is_file();
@@ -466,7 +616,13 @@ impl Catalog {
             Some(directory) => directory,
             None => {
                 let directory = project_root.join("catalog");
-                capture(&directory, arch)?;
+                capture(&directory, arch).map_err(|failure| {
+                    error(format!(
+                        "no catalog next to the program, and none can be made in {}, {}",
+                        directory.display(),
+                        failure.0
+                    ))
+                })?;
                 directory
             }
         };
@@ -507,6 +663,7 @@ impl Catalog {
             .collect::<BTreeMap<_, _>>();
         let ntdll_bytes = Rc::new(fs::read(directory.join(ntdll_name(arch)))?);
         override_ntdll_syscalls(&mut modules, &ntdll_bytes, arch)?;
+        add_common_controls_6(&mut modules);
         let machine = match document
             .machine
             .filter(|machine| for_machine(*machine).is_ok())
@@ -536,6 +693,8 @@ impl Catalog {
         });
     }
 
+    /// Adds the libraries next to the input, which come before those of the
+    /// system with the same name.
     pub fn add_local_modules(&mut self, input: &Path) {
         let Some(entries) = input.parent().and_then(|parent| fs::read_dir(parent).ok()) else {
             return;
@@ -546,9 +705,9 @@ impl Catalog {
             };
             let name = name.to_lowercase();
             if name.is_ascii()
-                && !self.modules.contains_key(&name)
-                && !self.api_sets.contains_key(&name)
-                && is_dll_image(&path)
+                && !KNOWN_LIBRARIES.contains(&name.as_str())
+                && self.api_set_host(&name).is_none()
+                && is_dll_image(&path, self.arch)
             {
                 let exports = OnceCell::new();
                 self.local_modules
@@ -570,11 +729,24 @@ impl Catalog {
         return self.local_modules.contains_key(name);
     }
 
+    /// Whether the program has a library that Windows knows nothing of.
+    pub fn is_own_module(&self, name: &str) -> bool {
+        return self.is_local_module(name) && !self.modules.contains_key(name);
+    }
+
+    /// Path of a module in the spelling the Windows loader has for it. Programs
+    /// that look for a module by a hash of its name can depend on the case.
     pub fn module_path(&self, name: &str) -> String {
-        return match self.local_modules.get(name) {
-            Some(module) => module.path.display().to_string(),
-            None => system32_path(name),
-        };
+        // An API set has no file, only the module behind it.
+        let name = self.api_set_host(name).unwrap_or(name);
+        if let Some(module) = self.local_modules.get(name) {
+            return module.path.display().to_string();
+        }
+        return system32_path(match name {
+            "kernel32.dll" => "KERNEL32.DLL",
+            "kernelbase.dll" => "KERNELBASE.dll",
+            _ => name,
+        });
     }
 
     pub fn wow64(&self) -> Result<bool> {
@@ -619,11 +791,24 @@ impl Catalog {
             .collect());
     }
 
+    /// The module behind an API set name. The schema lists a contract once, at
+    /// its latest revision, but programs name the one they were linked with, and
+    /// Windows accepts any.
+    pub fn api_set_host(&self, name: &str) -> Option<&str> {
+        let contract = api_set_contract(name)?;
+        return self
+            .api_sets
+            .range(contract.to_string()..)
+            .take_while(|(known, _)| known.starts_with(contract))
+            .find(|(known, _)| api_set_contract(known) == Some(contract))
+            .map(|(_, host)| host.as_str());
+    }
+
     pub fn exports(&self, name: &str) -> Result<&[ExportRecord]> {
         let mut current = name;
         let mut visited = HashSet::new();
         while !self.modules.contains_key(current) {
-            let Some(target) = self.api_sets.get(current) else {
+            let Some(target) = self.api_set_host(current) else {
                 break;
             };
             if !visited.insert(current) {
@@ -631,13 +816,11 @@ impl Catalog {
             }
             current = target;
         }
-        if let Some(exports) = self.modules.get(current) {
-            return Ok(exports);
-        }
-        let module = self
-            .local_modules
-            .get(current)
-            .ok_or_else(|| error(format!("module missing from catalog {}", current)))?;
+        let Some(module) = self.local_modules.get(current) else {
+            let exports = self.modules.get(current).map(Vec::as_slice);
+            let missing = || error(format!("module missing from catalog {}", current));
+            return exports.ok_or_else(missing);
+        };
         if let Some(exports) = module.exports.get() {
             return Ok(exports);
         }
@@ -692,5 +875,137 @@ impl Catalog {
         serde_json::to_writer_pretty(&mut writer, &document)?;
         writer.flush()?;
         return Ok(());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::arch::{BIT32, BIT64};
+    use crate::testing::Folder;
+    use crate::windows::testing::{exports, Image, Part};
+
+    fn record(name: &str, ordinal: u64) -> ExportRecord {
+        return ExportRecord {
+            name: Some(name.to_string()),
+            ordinal,
+            syscall: None,
+        };
+    }
+
+    #[test]
+    fn the_common_controls_have_the_exports_of_version_6() {
+        let unnamed = ExportRecord {
+            name: None,
+            ..record("", 411)
+        };
+        let system = vec![record("FlatSB_GetScrollInfo", 28), unnamed];
+        let mut modules = BTreeMap::from([("comctl32.dll".to_string(), system)]);
+        for _ in 0..2 {
+            add_common_controls_6(&mut modules);
+            let exports = &modules["comctl32.dll"];
+            assert_eq!(exports.len(), 2 + 30 + 6);
+            let ordinals: BTreeSet<u64> = exports.iter().map(|record| record.ordinal).collect();
+            assert_eq!(ordinals.len(), exports.len());
+            for (name, ordinal) in [
+                ("FlatSB_GetScrollInfo", 28),
+                ("TaskDialogIndirect", 345),
+                ("LoadIconMetric", 380),
+                ("GetWindowSubclass", 411),
+                ("DrawShadowText", 425),
+            ] {
+                let found = exports.iter().find(|record| record.ordinal == ordinal);
+                assert_eq!(found.unwrap().name.as_deref(), Some(name));
+            }
+            assert!(ordinals.contains(&392));
+        }
+        let mut without = BTreeMap::new();
+        add_common_controls_6(&mut without);
+        assert!(without.is_empty());
+    }
+
+    /// A library with one function.
+    fn library(arch: &Arch, name: &str) -> Vec<u8> {
+        let (data, directory) = exports(0x1000, &[name]);
+        let image = Image {
+            arch,
+            base: 0x1000_0000,
+            entry: 0,
+            dll: true,
+            parts: vec![Part::code(".text", data)],
+            directories: vec![directory],
+        };
+        return image.build();
+    }
+
+    #[test]
+    fn libraries_of_the_program_come_before_those_of_the_system() {
+        let folder = Folder::new("catalog");
+        let mut catalog = Catalog::empty(&BIT64);
+        for (name, arch) in [
+            ("vcruntime140.dll", &BIT64),
+            ("winmm.dll", &BIT32),
+            ("kernel32.dll", &BIT64),
+            ("other.dll", &BIT64),
+        ] {
+            fs::write(folder.join(name), library(arch, "Own")).unwrap();
+            if name != "other.dll" {
+                let exports = vec![record("System", 1)];
+                catalog.modules.insert(name.to_string(), exports);
+            }
+        }
+        catalog.add_local_modules(&folder.join("program.exe"));
+        // Windows takes kernel32 from its own folder in any case, and the
+        // other one left over is for programs of the other width.
+        for (name, local) in [
+            ("vcruntime140.dll", true),
+            ("winmm.dll", false),
+            ("kernel32.dll", false),
+            ("other.dll", true),
+        ] {
+            let first = &catalog.exports(name).unwrap()[0];
+            let expected = if local { "Own" } else { "System" };
+            assert_eq!(first.name.as_deref(), Some(expected), "{}", name);
+            assert_eq!(catalog.is_local_module(name), local, "{}", name);
+        }
+        assert!(catalog.is_own_module("other.dll"));
+        assert!(!catalog.is_own_module("vcruntime140.dll"));
+        let path = folder.join("vcruntime140.dll");
+        assert_eq!(
+            catalog.module_path("vcruntime140.dll"),
+            path.display().to_string()
+        );
+    }
+
+    #[test]
+    fn an_api_set_is_found_at_any_revision() {
+        let mut catalog = Catalog::empty(&BIT64);
+        let exports = vec![record("WaitOnAddress", 1)];
+        catalog
+            .modules
+            .insert("kernelbase.dll".to_string(), exports);
+        for (contract, host) in [
+            ("api-ms-win-core-synch-l1-2-1.dll", "kernelbase.dll"),
+            ("api-ms-win-core-synch-l1-20-0.dll", "missing.dll"),
+        ] {
+            catalog
+                .api_sets
+                .insert(contract.to_string(), host.to_string());
+        }
+        for revision in ["0", "1", "99"] {
+            let name = format!("api-ms-win-core-synch-l1-2-{}.dll", revision);
+            let exports = catalog.exports(&name).unwrap();
+            assert_eq!(exports[0].name.as_deref(), Some("WaitOnAddress"));
+        }
+        for name in [
+            "api-ms-win-core-synch-l1-3-0.dll",
+            "api-ms-win-core-synch-l1-2-x.dll",
+            "api-ms-win-core-synch-l1-2-.dll",
+            "api-ms-win-core-synch-l1-2.dll",
+            "api-ms-win-core-synch-l1-20-0.dll",
+            "api-ms-win-core-synch-l1-2-0.exe",
+        ] {
+            assert!(catalog.exports(name).is_err(), "{}", name);
+        }
     }
 }

@@ -1,10 +1,9 @@
 use serde_json::json;
-use x86rc_emu::Error;
 
 use crate::api::common::put;
 use crate::api::{writable_range, Arguments, Call, Reply};
 use crate::error::Result;
-use crate::guest::{read_u64, read_unicode_string, utf16_bytes, write_ptr, write_ptr_if_set};
+use crate::guest::{read_u64, utf16_bytes, write_ptr, write_ptr_if_set};
 use crate::report::{to_object, Object};
 use crate::tracer::writes::record_image_write;
 use crate::tracer::Engine;
@@ -49,19 +48,6 @@ fn reply_status(
     return Reply::value(status, details);
 }
 
-fn requested_name(uc: &Engine, call: &Call, attributes: u64) -> Result<Option<String>, Error> {
-    if call.arch.bits == 32 {
-        return call.object_name(uc, attributes).map(Some);
-    }
-    if attributes == 0 {
-        return Ok(None);
-    }
-    return match call.object_name_pointer(uc, attributes)? {
-        0 => Ok(None),
-        descriptor => read_unicode_string(uc, call.arch, descriptor, 4096).map(Some),
-    };
-}
-
 fn open_existing_file(
     uc: &mut Engine,
     call: &Call,
@@ -69,27 +55,19 @@ fn open_existing_file(
     options: u64,
 ) -> Result<Reply> {
     let [output, _, attributes, status_block] = *args;
-    let strict = call.arch.bits == 32;
-    if strict
-        && (!writable_range(uc, output, call.arch.ptr)
-            || !status_block_writable(uc, call, status_block))
+    if !writable_range(uc, output, call.arch.ptr) || !status_block_writable(uc, call, status_block)
     {
         return Reply::status(STATUS_ACCESS_VIOLATION);
     }
-    let name = match requested_name(uc, call, attributes) {
-        Ok(name) => name,
-        Err(_) if strict => return Reply::status(STATUS_ACCESS_VIOLATION),
-        Err(failure) => return Err(failure.into()),
+    let Ok(name) = call.object_name(uc, attributes) else {
+        return Reply::status(STATUS_ACCESS_VIOLATION);
     };
-    let mut details = Object::new();
-    if let Some(name) = &name {
-        details.insert("requested_file".to_string(), name.clone().into());
-    }
+    let details = to_object(json!({ "requested_file": name }));
     let files = &mut uc.data_mut().process.files;
-    let handle = files.open(name.as_deref().unwrap_or_default());
+    let handle = files.open(&name);
     let mut status = STATUS_OBJECT_NAME_NOT_FOUND;
     if let Some(handle) = handle {
-        if let Some(Handle::File(file)) = files.handles.get_mut(&handle).filter(|_| strict) {
+        if let Some(Handle::File(file)) = files.handles.get_mut(&handle) {
             file.position = 0;
             file.access = args.dword(1) as u32;
             file.mode = (options & 0x3E) as u32;
@@ -97,24 +75,13 @@ fn open_existing_file(
         write_ptr_if_set(uc, call.arch, output, handle)?;
         status = 0;
     }
-    if strict {
-        let information = u64::from(handle.is_some());
-        let status = io_status(uc, call, status_block, status, information)?;
-        return Reply::value(status, details);
-    }
-    if status_block != 0 {
-        write_ptr(uc, call.arch, status_block, status)?;
-        write_ptr(uc, call.arch, status_block + call.arch.ptr, 0)?;
-    }
+    let information = u64::from(handle.is_some());
+    let status = io_status(uc, call, status_block, status, information)?;
     return Reply::value(status, details);
 }
 
 pub fn nt_open_file(uc: &mut Engine, call: &Call, args: Arguments) -> Result<Reply> {
-    let options = if call.arch.bits == 32 {
-        call.stack_slot(uc, 5)?
-    } else {
-        0
-    };
+    let options = call.stack_slot(uc, 5)?;
     return open_existing_file(uc, call, args, options);
 }
 

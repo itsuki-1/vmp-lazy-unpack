@@ -113,7 +113,17 @@ pub fn decode_utf16_strict(bytes: &[u8]) -> Option<String> {
 }
 
 fn read_terminated<D>(uc: &Engine<D>, address: u64, width: usize) -> Result<Vec<u8>, Error> {
-    let limit = STRING_LIMIT * width;
+    return read_units(uc, address, width, STRING_LIMIT);
+}
+
+/// Reads up to `limit` units of `width` bytes, without the zero ending them.
+pub fn read_units<D>(
+    uc: &Engine<D>,
+    address: u64,
+    width: usize,
+    limit: usize,
+) -> Result<Vec<u8>, Error> {
+    let limit = limit.saturating_mul(width);
     let mut text = Vec::new();
     let mut cursor = address;
     while text.len() < limit {

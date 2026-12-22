@@ -1,7 +1,6 @@
 use object::pe::{
     IMAGE_DIRECTORY_ENTRY_BOUND_IMPORT, IMAGE_DIRECTORY_ENTRY_DEBUG, IMAGE_DIRECTORY_ENTRY_IAT,
-    IMAGE_DIRECTORY_ENTRY_SECURITY, IMAGE_NUMBEROF_DIRECTORY_ENTRIES, IMAGE_SCN_MEM_READ,
-    IMAGE_SCN_MEM_WRITE,
+    IMAGE_NUMBEROF_DIRECTORY_ENTRIES, IMAGE_SCN_MEM_READ, IMAGE_SCN_MEM_WRITE,
 };
 use object::LittleEndian as LE;
 
@@ -17,6 +16,8 @@ const MAX_SECTION_COUNT: usize = 96;
 const MIN_FILE_ALIGNMENT: u64 = 512;
 const MAX_FILE_ALIGNMENT: u64 = 65536;
 const TRAILING_ZERO_PADDING: usize = 4;
+/// Room for `.heapdmp`, `.idata`, `.rsrc` and `.devirt`.
+const ADDED_SECTIONS: usize = 4;
 
 pub fn dump_pe(
     mut read_memory: impl FnMut(u64, &mut [u8]) -> Result<()>,
@@ -90,7 +91,7 @@ pub fn dump_pe(
 
     let mut output = vec![0u8; header_size];
     read(0, &mut output)?;
-    let reserved_header_size = header_size.max(table_end + 3 * SECTION_HEADER_SIZE);
+    let reserved_header_size = header_size.max(table_end + ADDED_SECTIONS * SECTION_HEADER_SIZE);
     let raw_header_size = align_up(reserved_header_size as u64, file_alignment)? as usize;
     output.resize(raw_header_size, 0);
     let iat = pe.directory(IMAGE_DIRECTORY_ENTRY_IAT)?;
@@ -137,6 +138,7 @@ pub fn dump_pe(
         }
     }
     headers.clear_checksum();
+    headers.clear_signature();
     // A loader that maps an image away from its preferred base relocates it,
     // so the dump is only consistent with the base it was read from.
     match &mut headers.optional {
@@ -148,7 +150,6 @@ pub fn dump_pe(
         optional.size_of_image.set(LE, word(previous_end as usize)?);
     });
     for index in [
-        IMAGE_DIRECTORY_ENTRY_SECURITY,
         IMAGE_DIRECTORY_ENTRY_DEBUG,
         IMAGE_DIRECTORY_ENTRY_BOUND_IMPORT,
         IMAGE_DIRECTORY_ENTRY_IAT,

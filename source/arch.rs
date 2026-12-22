@@ -72,6 +72,9 @@ pub struct Arch {
     pub teb_base: u64,
     pub peb_base: u64,
     pub host_image_base: u64,
+    /// Where an image goes that Windows would move. The usual image bases
+    /// stay free for what it maps itself.
+    pub moved_image_base: u64,
     pub emu_heap_base: u64,
     pub emu_heap_size: u64,
     pub file_view_base: u64,
@@ -139,6 +142,7 @@ pub static BIT64: Arch = Arch {
     teb_base: 0x7FF7_0000_0000,
     peb_base: 0x7FF7_1000_0000,
     host_image_base: 0x0000_7FF9_0000_0000,
+    moved_image_base: 0x0000_7FF6_0000_0000,
     emu_heap_base: 0x0000_0200_0000_0000,
     emu_heap_size: 0x100_0000,
     file_view_base: 0x310_0000_0000,
@@ -196,6 +200,7 @@ pub static BIT32: Arch = Arch {
     teb_base: 0x7FFD_E000,
     peb_base: 0x7FFD_F000,
     host_image_base: 0x0100_0000,
+    moved_image_base: 0x4000_0000,
     emu_heap_base: 0x5000_0000,
     emu_heap_size: 0x100_0000,
     file_view_base: 0x5200_0000,

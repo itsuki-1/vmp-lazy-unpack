@@ -13,6 +13,16 @@ pub struct SkipData<'a> {
     ip: u64,
 }
 
+impl SkipData<'_> {
+    /// Goes on with the instruction at `address`.
+    pub fn skip_to(&mut self, address: u64) {
+        let position = address.wrapping_sub(self.ip) as usize;
+        if self.decoder.set_position(position).is_ok() {
+            self.decoder.set_ip(address);
+        }
+    }
+}
+
 impl Iterator for SkipData<'_> {
     type Item = (u64, usize, Option<Instruction>);
 

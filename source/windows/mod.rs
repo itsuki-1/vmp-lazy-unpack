@@ -4,6 +4,8 @@ pub mod constants;
 pub mod files;
 pub mod memory;
 mod process;
+#[cfg(test)]
+pub mod testing;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
@@ -20,10 +22,12 @@ use crate::arch::Arch;
 use crate::binary::{write_u16, write_u32};
 use crate::catalog::{Catalog, ExportRecord};
 use crate::error::{error, Result};
-use crate::guest::write_ptr;
+use crate::guest::{read_u32, write_ptr};
 use crate::imports::{ImportKey, SlotMap, Symbol};
 use crate::pe::{headers_mut, pod_mut, with_optional, word, HeadersMut, OptionalHeaderMut, Pe};
 use crate::report::ModuleImage;
+
+pub use process::{initialize_tls, system_module, LoaderData};
 
 pub const PAGE_SIZE: u64 = 0x1000;
 pub const REGION_ALIGNMENT: u64 = 0x10000;
@@ -38,6 +42,8 @@ const FUNCTIONS_RVA: u64 = 0x1100;
 const EXPORT_DIRECTORY_SIZE: u64 = 0x8000;
 const HEADERS_SIZE: u64 = 0x400;
 const PE_HEADER_OFFSET: usize = 0x80;
+/// `SizeOfImage` behind the signature and the file header, for either width.
+const IMAGE_SIZE_OFFSET: u64 = 0x50;
 const MODULE_CHARACTERISTICS: u16 = 0x2022;
 
 const SYSTEM_EXPORT_MODULES: [&str; 4] = ["kernel32.dll", "kernelbase.dll", NTDLL, "user32.dll"];
@@ -101,6 +107,7 @@ pub struct Environment {
     pub wow64: bool,
     pub modules: EmuModules,
     pub process_image: ModuleImage,
+    pub loader_data: LoaderData,
 }
 
 #[derive(Default)]
@@ -150,7 +157,7 @@ pub fn handler_key(symbol: &str) -> String {
 
 pub fn export_key(symbol: &Symbol) -> ExportKey {
     return match symbol {
-        Symbol::Name(name) => ExportKey::Name(name.to_lowercase()),
+        Symbol::Name(name) => ExportKey::Name(name.clone()),
         Symbol::Ordinal(ordinal) => ExportKey::Ordinal(u64::from(*ordinal)),
     };
 }
@@ -163,7 +170,7 @@ pub fn system32_path(name: &str) -> String {
     return format!("C:\\Windows\\System32\\{}", name);
 }
 
-fn synthetic_headers<'a>(
+pub fn synthetic_headers<'a>(
     data: &'a mut [u8],
     arch: &Arch,
     sections: u16,
@@ -289,16 +296,7 @@ pub fn build_emu_module_blob<'a>(
     }
     let used_indexes: BTreeSet<u64> = assignments.iter().map(|&(_, index)| index).collect();
     let stub_indexes = catalog.stub_indexes(module_name, &used_indexes)?;
-    let stub_rva = |index: u64| -> Result<u64> {
-        return stub_indexes
-            .get(&index)
-            .map(|stub| STUBS_RVA + stub * STUB_SIZE)
-            .ok_or_else(|| error(format!("no stub for export index {}", index)));
-    };
     let function_count = used_indexes.last().copied().unwrap_or(0) + 1;
-    if function_count > (arch.emu_module_size - STUBS_RVA) / STUB_SIZE {
-        return Err(error(format!("export table too large for {}", module_name)));
-    }
     let names_rva = round_up(FUNCTIONS_RVA + function_count * 4, 4);
     let ordinals_rva = round_up(names_rva + named.len() as u64 * 4, 4);
     let strings_rva = round_up(ordinals_rva + named.len() as u64 * 2, 4);
@@ -310,17 +308,29 @@ pub fn build_emu_module_blob<'a>(
         strings.extend_from_slice(name.as_bytes());
         strings.push(0);
     }
-    if strings_rva + strings.len() as u64 > STUBS_RVA {
+    // Modules with thousands of exports need more space than the usual one,
+    // both for the names in front of the stubs and for the stubs.
+    let stubs_rva = STUBS_RVA.max(round_up(strings_rva + strings.len() as u64, PAGE_SIZE));
+    let stub_count = stub_indexes.values().max().map_or(0, |last| last + 1);
+    let stubs_end = round_up(stubs_rva + stub_count * STUB_SIZE, PAGE_SIZE);
+    let module_size = arch.emu_module_size.max(stubs_end);
+    if module_size > arch.emu_module_stride {
         return Err(error(format!("export table too large for {}", module_name)));
     }
+    let stub_rva = |index: u64| -> Result<u64> {
+        return stub_indexes
+            .get(&index)
+            .map(|stub| stubs_rva + stub * STUB_SIZE)
+            .ok_or_else(|| error(format!("no stub for export index {}", index)));
+    };
 
-    let mut blob = vec![0u8; arch.emu_module_size as usize];
+    let mut blob = vec![0u8; module_size as usize];
     let headers = synthetic_headers(
         &mut blob,
         arch,
         0,
         MODULE_CHARACTERISTICS,
-        (module_base, arch.emu_module_size),
+        (module_base, module_size),
     )?;
     let export = &mut headers.directories[IMAGE_DIRECTORY_ENTRY_EXPORT];
     export.virtual_address.set(LE, word(EXPORT_RVA)?);
@@ -328,10 +338,17 @@ pub fn build_emu_module_blob<'a>(
 
     blob[strings_rva as usize..][..strings.len()].copy_from_slice(&strings);
 
+    // The usual start of an export, long enough to be hooked: VMProtect's
+    // runtime patches some and gives up when it cannot.
+    let code: &[u8] = if arch.bits == 64 {
+        &[0x48, 0x89, 0x5C, 0x24, 0x08, 0x31, 0xC0, 0xC3]
+    } else {
+        &[0x8B, 0xFF, 0x55, 0x8B, 0xEC, 0x31, 0xC0, 0x5D, 0xC3]
+    };
     for &index in &used_indexes {
         let stub = stub_rva(index)?;
         write_u32(&mut blob, (FUNCTIONS_RVA + index * 4) as usize, stub)?;
-        blob[stub as usize..][..3].copy_from_slice(&[0x31, 0xC0, 0xC3]);
+        blob[stub as usize..][..code.len()].copy_from_slice(code);
     }
 
     for (position, (&(_, index), &rva)) in named.iter().zip(&name_rvas).enumerate() {
@@ -446,6 +463,11 @@ pub fn map_emu_windows_modules<D>(
     return Ok(modules);
 }
 
+/// Size of a mapped module, as its headers give it.
+pub fn module_size<D>(uc: &Engine<D>, base: u64) -> Result<u64> {
+    return Ok(read_u32(uc, base + PE_HEADER_OFFSET as u64 + IMAGE_SIZE_OFFSET)?);
+}
+
 fn map_bytes<D>(uc: &mut Engine<D>, base: u64, bytes: &[u8]) -> Result<()> {
     uc.mem_map(base, bytes.len() as u64, Permission::ALL)?;
     uc.mem_write(base, bytes)?;
@@ -471,4 +493,79 @@ fn map_file_view<D>(
         preferred
     };
     return map_bytes(uc, base, &bytes);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::guest::{read_ascii, read_uint};
+    use crate::windows::bit32::wow64::Bit32Modules;
+    use crate::windows::bit64::process::Bit64Modules;
+
+    /// A module with `count` functions, of which the last ones have a name.
+    fn crowded(arch: &'static Arch, count: u64, names: &[String]) -> Catalog {
+        let unnamed = count - names.len() as u64;
+        let records = (0..count)
+            .map(|index| ExportRecord {
+                name: (index >= unnamed).then(|| names[(index - unnamed) as usize].clone()),
+                ordinal: index + 1,
+                syscall: None,
+            })
+            .collect();
+        let mut catalog = Catalog::empty(arch);
+        catalog.modules.insert("large.dll".to_string(), records);
+        return catalog;
+    }
+
+    #[test]
+    fn a_module_can_have_thousands_of_exports() {
+        let names: Vec<String> = (0..8000)
+            .map(|index| format!("?export{:053}", index))
+            .collect();
+        let wide = Bit32Modules {
+            wow64: true,
+            argument_count: &|_| None,
+        };
+        let formats: [&dyn ModuleFormat; 2] = [&Bit64Modules, &wide];
+        for format in formats {
+            let arch = format.arch();
+            let base = arch.emu_module_base;
+            for (count, names) in [(8000, names.as_slice()), (42021, &names[..1])] {
+                let catalog = crowded(arch, count, names);
+                let mut symbols = BTreeSet::new();
+                add_export_symbols(&mut symbols, catalog.exports("large.dll").unwrap()).unwrap();
+                let mut uc = new_engine(arch, ());
+                let mut modules = EmuModules::default();
+                map_emu_module(
+                    &mut uc,
+                    &catalog,
+                    format,
+                    "large.dll",
+                    &symbols,
+                    base,
+                    &mut modules,
+                )
+                .unwrap();
+                let size = module_size(&uc, base).unwrap();
+                assert!(size <= arch.emu_module_stride);
+                assert_eq!(uc.mem_regions()[0].end + 1, base + size);
+
+                // Every name leads to its function, as a guest would find it.
+                let field = |offset| read_u32(&uc, base + EXPORT_RVA + offset).unwrap();
+                assert_eq!((field(20), field(24)), (count, names.len() as u64));
+                let (functions, pointers, ordinals) = (field(28), field(32), field(36));
+                let mut seen = BTreeSet::new();
+                for index in 0..names.len() as u64 {
+                    let pointer = read_u32(&uc, base + pointers + 4 * index).unwrap();
+                    let name = read_ascii(&uc, base + pointer).unwrap();
+                    let ordinal = read_uint(&uc, base + ordinals + 2 * index, 2).unwrap();
+                    let function = read_u32(&uc, base + functions + 4 * ordinal).unwrap();
+                    let key = (base, ExportKey::Name(name.clone()));
+                    assert_eq!(modules.export_lookup[&key], base + function);
+                    assert!(function + STUB_SIZE <= size && seen.insert(function));
+                    assert!(names.contains(&name));
+                }
+            }
+        }
+    }
 }

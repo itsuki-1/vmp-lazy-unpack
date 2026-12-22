@@ -7,8 +7,9 @@ use crate::catalog::Catalog;
 use crate::error::{error, Result};
 use crate::imports::xor::{recover_keys, XorImportDecoder};
 use crate::imports::{
-    backend_for, import_slots, reconstruct_imports, EncodedImport, EncodedImports, EncodedMetadata,
-    Entries, ImportRecord, ImportReport, Reconstruction, Symbol,
+    backend_for, import_slots, reconstruct_imports, unresolved_entries, EncodedImport,
+    EncodedImports, EncodedMetadata, Entries, ImportRecord, ImportReport, Reconstruction, Symbol,
+    UnresolvedEntry,
 };
 use crate::pe::Pe;
 use crate::report::Hex;
@@ -49,9 +50,16 @@ struct TableEntry {
 }
 
 #[derive(Serialize)]
-pub struct StaticModule {
+struct StaticModule {
     tables: Entries<TableEntry>,
     imports: Vec<StaticImport>,
+}
+
+#[derive(Serialize)]
+pub struct StaticMetadata {
+    image_base: Hex,
+    imports: Entries<StaticModule>,
+    unresolved_calls: Vec<UnresolvedEntry>,
 }
 
 pub fn find_static_imports(
@@ -65,15 +73,10 @@ pub fn find_static_imports(
             modules.insert(name);
         }
     }
+    // Nothing is mapped, so only the names count.
     let module_bases: BTreeMap<String, u64> = modules
         .into_iter()
-        .enumerate()
-        .map(|(index, name)| {
-            (
-                name.to_string(),
-                arch.emu_module_base + index as u64 * arch.emu_module_stride,
-            )
-        })
+        .map(|name| (name.to_string(), 0))
         .collect();
     let slots = import_slots(pe)?;
     let bootstrap_modules: BTreeSet<&str> = slots.iter().map(|(_, key)| key.0.as_str()).collect();
@@ -132,6 +135,7 @@ pub fn recover_static_imports(
         resolved_imports: Vec::new(),
         recovered_iat: Vec::new(),
         encoded_imports,
+        stand_ins: Vec::new(),
     };
     let (rebuilt, reconstruction) =
         reconstruct_imports(backend_for(arch), pe, &evidence, &ranges, None)?;
@@ -142,7 +146,7 @@ pub fn static_import_metadata(
     pe: &Pe,
     recovered: &EncodedImports,
     reconstruction: &Reconstruction,
-) -> Result<Entries<StaticModule>> {
+) -> Result<StaticMetadata> {
     let base = pe.optional_header.image_base;
     let records: HashMap<u64, &EncodedImport> = recovered
         .imports
@@ -222,5 +226,161 @@ pub fn static_import_metadata(
             },
         ));
     }
-    return Ok(Entries(modules));
+    return Ok(StaticMetadata {
+        image_base: Hex(base),
+        imports: Entries(modules),
+        unresolved_calls: unresolved_entries(reconstruction),
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use object::pe::IMAGE_DIRECTORY_ENTRY_SECURITY;
+    use object::LittleEndian as LE;
+    use serde_json::json;
+
+    use super::*;
+    use crate::arch::{BIT32, BIT64};
+    use crate::imports::UnresolvedCall;
+    use crate::pe::headers_mut;
+    use crate::testing::{catalog, xor_table, xor_text, PeBuilder, DATA};
+
+    const KEY: u32 = 0x1D10_2819;
+    const KERNEL32: (&str, &[&str]) = ("kernel32.dll", &["Beep", "GetTickCount", "Sleep"]);
+
+    /// An image whose first section holds the slots and whose second one
+    /// holds the encrypted tables, as made by `tables` for its address.
+    fn protected(arch: &'static Arch, tables: impl Fn(u64, u64) -> Vec<u8>) -> Pe {
+        let mut builder = PeBuilder::new(arch);
+        let slots = builder.section(".data", DATA, &[0xCC; 0x100]);
+        let content = tables(builder.next_rva(), slots);
+        builder.section(".vmp0", DATA, &content);
+        builder.imports(true, &[("KERNEL32.dll", &["Beep"])]);
+        return Pe::parse(builder.build()).unwrap();
+    }
+
+    fn imports(recovered: &EncodedImports) -> Vec<String> {
+        return recovered
+            .imports
+            .iter()
+            .map(|record| format!("{}!{}", record.module, record.symbol))
+            .collect();
+    }
+
+    #[test]
+    fn imports_outside_the_catalog_are_kept() {
+        for arch in [&BIT64, &BIT32] {
+            let catalog = catalog(arch, &[KERNEL32]);
+            let pe = protected(arch, |rva, slots| {
+                let vendor = [("vendor_open", slots, 1), ("#9", slots + 8, 2)];
+                let system = [("Sleep", slots + 16, 3), ("NoSuchExport", slots + 24, 4)];
+                let mut content = xor_text(KEY, "NtQueryInformationProcess");
+                for (module, rows) in [("Vendor.dll", vendor), ("KERNEL32.dll", system)] {
+                    let table = xor_table(KEY, rva + content.len() as u64, module, &rows);
+                    content.extend(table);
+                }
+                content
+            });
+            let recovered = find_static_imports(&pe, &catalog, arch).unwrap();
+            let expected = [
+                "vendor.dll!vendor_open",
+                "vendor.dll!ordinal_9",
+                "kernel32.dll!Sleep",
+                "kernel32.dll!NoSuchExport",
+            ];
+            assert_eq!(imports(&recovered), expected);
+            let (rebuilt, mut reconstruction) =
+                recover_static_imports(pe, arch, &recovered).unwrap();
+            assert_eq!(reconstruction.import_count, 5);
+            reconstruction.unresolved_calls.push(UnresolvedCall {
+                rva: 0x1010,
+                target_rva: None,
+            });
+            let metadata = static_import_metadata(&rebuilt, &recovered, &reconstruction).unwrap();
+            let metadata = serde_json::to_value(metadata).unwrap();
+            assert!(metadata["image_base"].is_string());
+            let vendor = &metadata["imports"]["vendor.dll"]["imports"];
+            assert_eq!(vendor.as_array().unwrap().len(), 2);
+            let unresolved = json!([{ "rva": "0x1010", "target_rva": null }]);
+            assert_eq!(metadata["unresolved_calls"], unresolved);
+        }
+    }
+
+    #[test]
+    fn data_behind_the_sections_is_repeated_at_the_end() {
+        for arch in [&BIT64, &BIT32] {
+            let catalog = catalog(arch, &[KERNEL32]);
+            let pe = protected(arch, |rva, slots| {
+                let query = xor_text(KEY, "NtQueryInformationProcess");
+                let rows = [("Sleep", slots, 1)];
+                let table = xor_table(KEY, rva + query.len() as u64, "KERNEL32.dll", &rows);
+                [query, table].concat()
+            });
+            let end = pe.data.len();
+            let certificate = [&[24, 0, 0, 0, 0, 2, 2, 0][..], &[0x30; 16]].concat();
+            for (data, signature) in [
+                (b"an archive".to_vec(), (0, 0)),
+                (
+                    [b"an archive......", &certificate[..]].concat(),
+                    (end + 16, 24),
+                ),
+                (certificate.clone(), (end, 24)),
+            ] {
+                let mut file = pe.data.to_vec();
+                file.extend_from_slice(&data);
+                let headers = headers_mut(&mut file).unwrap();
+                let directory = &mut headers.directories[IMAGE_DIRECTORY_ENTRY_SECURITY];
+                directory.virtual_address.set(LE, signature.0 as u32);
+                directory.size.set(LE, signature.1);
+                let signed = Pe::parse(file).unwrap();
+                let overlay = signed.overlay();
+                let recovered = find_static_imports(&signed, &catalog, arch).unwrap();
+                let (rebuilt, _) = recover_static_imports(signed, arch, &recovered).unwrap();
+                assert_eq!(rebuilt.overlay(), overlay);
+                assert_eq!(
+                    rebuilt
+                        .directory(IMAGE_DIRECTORY_ENTRY_SECURITY)
+                        .unwrap()
+                        .size,
+                    0
+                );
+                if overlay.is_empty() {
+                    // The last section grew in place, over the signature.
+                    let sections = rebuilt.sections.iter().zip(&pe.sections);
+                    for (section, before) in sections {
+                        assert_eq!(section.pointer_to_raw_data, before.pointer_to_raw_data);
+                    }
+                } else {
+                    assert_eq!(rebuilt.data[end..end + overlay.len()], overlay);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn made_up_addresses_fit_a_pointer() {
+        for arch in [&BIT64, &BIT32] {
+            let mut catalog = catalog(arch, &[KERNEL32]);
+            for index in 0..2000 {
+                let module = format!("a{}.dll", index);
+                catalog.modules.insert(module, Vec::new());
+            }
+            let pe = protected(arch, |rva, slots| {
+                let query = xor_text(KEY, "NtQueryInformationProcess");
+                let rows = [("GetTickCount", slots, 0x1234), ("#3", slots + 8, -0x77)];
+                let table = xor_table(KEY, rva + query.len() as u64, "KERNEL32.dll", &rows);
+                [query, table].concat()
+            });
+            let recovered = find_static_imports(&pe, &catalog, arch).unwrap();
+            let expected = ["kernel32.dll!GetTickCount", "kernel32.dll!ordinal_3"];
+            assert_eq!(imports(&recovered), expected);
+            assert_ne!(
+                recovered.imports[0].emu_address,
+                recovered.imports[1].emu_address
+            );
+            let (rebuilt, reconstruction) = recover_static_imports(pe, arch, &recovered).unwrap();
+            assert_eq!(reconstruction.import_count, 3);
+            assert!(static_import_metadata(&rebuilt, &recovered, &reconstruction).is_ok());
+        }
+    }
 }

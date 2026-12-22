@@ -4,7 +4,7 @@ use std::sync::Arc;
 use x86rc_emu::Engine;
 
 use crate::arch::BIT64;
-use crate::binary::{read_u32, read_u64};
+use crate::binary::{find_all, read_u32, read_u64};
 use crate::error::{error, Result};
 use crate::guest;
 use crate::imports::{EncodedImport, EncodedMetadata, Targets};
@@ -13,6 +13,7 @@ use crate::pe::Pe;
 const TARGET_BELOW: u64 = 0x7FFF_FFFF;
 const TARGET_ABOVE: u64 = 0x8000_0000;
 const TABLE_ROW_SIZE: usize = 12;
+const ORDINAL_FLAG: u32 = 0x8000_0000;
 
 fn advance(a: u32, b: u32) -> [u32; 2] {
     let total = a.wrapping_add(b);
@@ -53,6 +54,16 @@ pub fn validate_metadata(pe: &Pe, record: &EncodedImport) -> Result<bool> {
         }
         EncodedMetadata::Xor { .. } => return Err(error("unknown arx import source")),
     }
+}
+
+/// Tells whether a row can start with `word`: the address of a name or, marked
+/// like in the xor tables, an ordinal. This only filters. What a row imports
+/// is decided by its slot, which has to hold the address of a known function.
+fn names_function(word: u32, image_size: usize) -> bool {
+    if word & ORDINAL_FLAG != 0 {
+        return (1..=0xFFFF).contains(&(word & !ORDINAL_FLAG));
+    }
+    return word != 0 && (word as usize) < image_size;
 }
 
 struct Reference {
@@ -166,8 +177,7 @@ impl ArxImportDecoder {
         }
         let ([name, slot, key], after, after_state) = decode_words::<3>(image, offset, state)?;
         let slot_limit = image.len().checked_sub(8);
-        if name == 0
-            || name as usize >= image.len()
+        if !names_function(name, image.len())
             || slot == 0
             || !slot_limit.is_some_and(|limit| slot as usize <= limit)
         {
@@ -269,14 +279,6 @@ impl ArxImportDecoder {
         next: &Observation,
         targets: &Targets,
     ) -> Result<Option<EncodedImport>> {
-        let words = |stack: &[u8]| -> HashSet<u32> {
-            stack
-                .chunks_exact(4)
-                .map(|chunk| u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
-                .collect()
-        };
-        let current = words(&observation.stack);
-        let following = words(&next.stack);
         let mut keys: Vec<(u64, i32)> = Vec::new();
         for index in (0..observation.stack.len().saturating_sub(7)).step_by(8) {
             let api = read_u64(&observation.stack, index)?;
@@ -287,6 +289,17 @@ impl ArxImportDecoder {
                 }
             }
         }
+        if keys.is_empty() {
+            return Ok(None);
+        }
+        let words = |stack: &[u8]| -> HashSet<u32> {
+            stack
+                .chunks_exact(4)
+                .map(|chunk| u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+                .collect()
+        };
+        let current = words(&observation.stack);
+        let following = words(&next.stack);
         for &a in &current {
             for &b in &current {
                 let mut state = [a, b];
@@ -296,11 +309,15 @@ impl ArxImportDecoder {
                 if !following.contains(&state[0]) || !following.contains(&state[1]) {
                     continue;
                 }
-                for (offset, bytes) in image.windows(4).enumerate() {
-                    let mask = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) ^ a ^ b;
-                    let Some(&(api, key)) = keys.iter().find(|(_, key)| *key as u32 == mask) else {
-                        continue;
-                    };
+                // Zeros are on every stack and stay zeros, so this comes here for
+                // each write. They are what reads the rows of xor tables, which
+                // are not encrypted.
+                let places = keys.iter().flat_map(|&(api, key)| {
+                    let cipher = (key as u32 ^ a ^ b).to_le_bytes();
+                    let offsets = find_all(image, &cipher).into_iter();
+                    return offsets.map(move |offset| (offset, api, key));
+                });
+                for (offset, api, key) in places {
                     if self
                         .row(image, offset + 4, advance(a, b), targets)?
                         .is_none()
@@ -412,5 +429,149 @@ impl ArxImportDecoder {
             }
         }
         return Ok(records.into_values().collect());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::rc::Rc;
+
+    use super::*;
+    use crate::binary::{write_u32, write_u64};
+    use crate::imports::ImportTarget;
+    use crate::testing::symbol;
+
+    const BASE: u64 = 0x1_4000_0000;
+    const TABLE: usize = 0x100;
+    const NAME: u32 = 0x400;
+    const SLOTS: u64 = 0x800;
+    const STATE: [u32; 2] = [0x9E37_79B9, 0x0123_4567];
+    const BY_ORDINAL: u32 = 0x8000_0000;
+    const FUNCTIONS: [(&str, &str); 4] = [
+        ("ws2_32.dll", "WSAStartup"),
+        ("ws2_32.dll", "socket"),
+        ("oleaut32.dll", "SysAllocString"),
+        ("oleaut32.dll", "#6"),
+    ];
+
+    fn api(function: u64) -> u64 {
+        return 0x7FFA_0004_0000 + 0x10 * function;
+    }
+
+    fn key(function: u64) -> i32 {
+        return -0x1234_5678 + 0x1111_1111 * function as i32;
+    }
+
+    fn slot(function: u64) -> u64 {
+        return SLOTS + 8 * function;
+    }
+
+    fn row(name: u32, function: u64) -> [u32; 3] {
+        return [name, slot(function) as u32, key(function) as u32];
+    }
+
+    fn targets() -> Targets {
+        let target = |(function, (module, name)): (usize, &(&str, &str))| {
+            let key = (module.to_string(), symbol(name));
+            let handler = None;
+            (api(function as u64), Rc::new(ImportTarget { key, handler }))
+        };
+        return FUNCTIONS.iter().enumerate().map(target).collect();
+    }
+
+    /// An image with initialized slots and an encrypted table, and the state
+    /// of the cipher before each word of it.
+    fn encrypted(state: [u32; 2], words: &[u32]) -> (Vec<u8>, Vec<[u32; 2]>) {
+        let mut image = vec![0u8; 0x1000];
+        for function in 0..FUNCTIONS.len() as u64 {
+            let stored = BIT64.sub_key(api(function), key(function));
+            write_u64(&mut image, slot(function) as usize, stored).unwrap();
+        }
+        let mut states = vec![state];
+        for (index, word) in words.iter().enumerate() {
+            let [a, b] = states[index];
+            let offset = TABLE + 4 * index;
+            write_u32(&mut image, offset, u64::from(word ^ a ^ b)).unwrap();
+            states.push(advance(a, b));
+        }
+        return (image, states);
+    }
+
+    /// Recovers the imports after the slots of the first functions were
+    /// written with these values on the stack.
+    fn recover(image: &[u8], targets: &Targets, stacks: &[&[u64]]) -> Vec<(u64, String)> {
+        let mut decoder = ArxImportDecoder::new(BASE, BASE + image.len() as u64, targets);
+        for (function, stack) in stacks.iter().enumerate() {
+            let slot = slot(function as u64);
+            let stack = stack.iter().flat_map(|value| value.to_le_bytes()).collect();
+            let value = read_u64(image, slot as usize).unwrap();
+            decoder.observe(BASE + slot, value, stack, Vec::new());
+        }
+        let records = decoder.recover(image, targets).unwrap();
+        return records
+            .iter()
+            .map(|record| {
+                (
+                    record.slot_rva,
+                    format!("{}!{}", record.module, record.symbol),
+                )
+            })
+            .collect();
+    }
+
+    fn pair([a, b]: [u32; 2]) -> u64 {
+        return u64::from(b) << 32 | u64::from(a);
+    }
+
+    #[test]
+    fn rows_can_name_an_ordinal() {
+        let mut words = Vec::new();
+        words.extend(row(NAME, 0));
+        words.extend(row(BY_ORDINAL | 23, 1));
+        words.extend([NAME, 2]);
+        words.extend(row(BY_ORDINAL | 2, 2));
+        words.extend(row(BY_ORDINAL | 6, 3));
+        let (image, states) = encrypted(STATE, &words);
+        let stack = [BASE + TABLE as u64, api(0), pair(states[2])];
+        let expected: Vec<_> = [
+            "ws2_32.dll!WSAStartup",
+            "ws2_32.dll!socket",
+            "oleaut32.dll!SysAllocString",
+            "oleaut32.dll!ordinal_6",
+        ]
+        .iter()
+        .enumerate()
+        .map(|(function, name)| (slot(function as u64), name.to_string()))
+        .collect();
+        assert_eq!(recover(&image, &targets(), &[&stack]), expected);
+
+        // Without a function at the decoded address the row is not trusted.
+        let mut fewer = targets();
+        fewer.remove(&api(1));
+        assert!(recover(&image, &fewer, &[&stack]).is_empty());
+        for name in [BY_ORDINAL, BY_ORDINAL | 0x1_0017] {
+            let words = [row(NAME, 0), row(name, 1)].concat();
+            let (image, _) = encrypted(STATE, &words);
+            assert!(recover(&image, &targets(), &[&stack]).is_empty());
+        }
+    }
+
+    #[test]
+    fn the_next_write_confirms_a_state() {
+        let words = [row(NAME, 0), row(NAME, 1), row(NAME, 2)].concat();
+        let (image, states) = encrypted(STATE, &words);
+        let stacks: [&[u64]; 2] = [&[api(0), pair(states[2])], &[pair(states[5])]];
+        assert_eq!(recover(&image, &targets(), &stacks).len(), 3);
+        let stacks: [&[u64]; 2] = [&[pair(states[2])], &[pair(states[5])]];
+        assert!(recover(&image, &targets(), &stacks).is_empty());
+    }
+
+    #[test]
+    fn zeros_on_the_stack_read_a_plain_table() {
+        let words = [row(NAME, 0), row(NAME, 1)].concat();
+        let (image, states) = encrypted([0, 0], &words);
+        assert_eq!(states.last(), Some(&[0, 0]));
+        let stacks: [&[u64]; 2] = [&[api(0), 0], &[0]];
+        assert_eq!(recover(&image, &targets(), &stacks).len(), 2);
     }
 }

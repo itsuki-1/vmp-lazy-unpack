@@ -1,10 +1,14 @@
-use x86rc_emu::{HookId, InstructionHook, MemoryHook, Register};
+use std::time::Duration;
 
+use x86rc_emu::{HookId, InstructionHook, MemoryHook, Register, StopReason};
+
+use crate::api::startup::{update_shared_clocks, SHARED_CLOCKS};
 use crate::arch::BIT64;
 use crate::error::Result;
 use crate::tracer::blocks::{is_interesting, on_block};
+use crate::tracer::page_trap::{remaining_time, TIME_LIMIT_REACHED};
 use crate::tracer::writes::on_write;
-use crate::tracer::{bit32, bit64, traps, Engine, Platform};
+use crate::tracer::{bit32, bit64, extensions, fail, ip, traps, Engine, Platform};
 
 const POINTER_WRITE: usize = 4;
 
@@ -21,6 +25,18 @@ pub fn install_common(uc: &mut Engine, handles: &mut Vec<HookId>) {
             Ok(true)
         },
     ));
+    for (start, end) in SHARED_CLOCKS {
+        handles.push(uc.add_mem_hook(
+            MemoryHook::Read,
+            start,
+            end,
+            |uc: &mut Engine, _, _, _, _| {
+                let updated = update_shared_clocks(uc);
+                fail(uc, updated);
+                Ok(true)
+            },
+        ));
+    }
     if uc.data().trace.diagnostics.is_some() {
         let peb = uc.data().arch.peb_base;
         handles.push(uc.add_mem_hook(
@@ -66,6 +82,18 @@ pub fn install_common(uc: &mut Engine, handles: &mut Vec<HookId>) {
             Ok(traps::on_cpuid(uc))
         }),
     );
+    for (instruction, with_processor) in [
+        (InstructionHook::Rdtsc, false),
+        (InstructionHook::Rdtscp, true),
+    ] {
+        handles.push(
+            uc.add_instruction_hook(instruction, move |uc: &mut Engine| {
+                traps::on_timestamp(uc, with_processor);
+                Ok(true)
+            }),
+        );
+    }
+    handles.push(uc.add_unsupported_hook(extensions::execute));
 }
 
 pub fn finish(
@@ -102,7 +130,22 @@ pub fn run(uc: &mut Engine, entry: u64) -> Result<Option<String>> {
             Ok(traps::on_invalid_memory(uc, access, address, size, value))
         },
     ));
-    let outcome = uc.emu_start(entry, None, None, None);
-    let outcome = Ok(outcome.err().map(|failure| failure.to_string()));
-    finish(uc, handles, outcome)
+    let mut address = entry;
+    let outcome = loop {
+        let remaining = remaining_time(uc);
+        if remaining == Some(Duration::ZERO) {
+            break Some(TIME_LIMIT_REACHED.to_string());
+        }
+        match uc.emu_start(address, None, remaining, None) {
+            Ok(StopReason::Halted) => traps::on_halt(uc),
+            Ok(StopReason::Timeout) => {}
+            Ok(_) => break None,
+            Err(failure) => break Some(failure.to_string()),
+        }
+        if uc.data().stopped() {
+            break None;
+        }
+        address = ip(uc);
+    };
+    finish(uc, handles, Ok(outcome))
 }

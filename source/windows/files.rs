@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use x86rc_emu::SharedMemory;
@@ -9,8 +9,9 @@ use crate::windows::{basename, PAGE_SIZE, REGION_ALIGNMENT};
 
 pub const PAGEFILE_SECTION_NAME: &str = "[pagefile]";
 pub const VIEW_LIMIT: u64 = 512 * 1024 * 1024;
+const FILE_LIMIT: u64 = 512 * 1024 * 1024;
 
-const FIRST_HANDLE: u64 = 0x2000;
+pub const FIRST_HANDLE: u64 = 0x2000;
 const IMAGE_SECTION_ATTRIBUTE: u64 = 0x100_0000;
 
 #[derive(Clone)]
@@ -37,6 +38,9 @@ pub enum Handle {
     },
     DebugObject,
     Thread,
+    Snapshot {
+        position: usize,
+    },
 }
 
 pub struct View {
@@ -48,6 +52,7 @@ pub struct View {
 
 pub struct FileModel {
     files: HashMap<Rc<str>, Rc<Vec<u8>>>,
+    created: HashSet<Rc<str>>,
     pub handles: HashMap<u64, Handle>,
     next_handle: u64,
     next_view: u64,
@@ -62,6 +67,7 @@ impl FileModel {
     pub fn new(next_view: u64) -> FileModel {
         return FileModel {
             files: HashMap::new(),
+            created: HashSet::new(),
             handles: HashMap::new(),
             next_handle: FIRST_HANDLE,
             next_view,
@@ -71,6 +77,47 @@ impl FileModel {
 
     pub fn add_file(&mut self, name: &str, data: Rc<Vec<u8>>) {
         self.files.insert(name.to_lowercase().into(), data);
+    }
+
+    /// Adds an empty file for the guest, which only exists in the model.
+    pub fn create(&mut self, path: &str) {
+        let name: Rc<str> = file_name(path).into();
+        self.created.insert(Rc::clone(&name));
+        self.files.insert(name, Rc::new(Vec::new()));
+    }
+
+    /// Writes `data` at `position` and moves the file pointer behind it, or
+    /// lets the file end there without data. Only a file the guest created
+    /// changes for other handles as well, the ones it started with stay as
+    /// they are.
+    pub fn write(&mut self, handle: u64, position: u64, data: Option<&[u8]>) -> bool {
+        let Some(Handle::File(file)) = self.handles.get_mut(&handle) else {
+            return false;
+        };
+        let end = position.saturating_add(data.map_or(0, |data| data.len() as u64));
+        if end > FILE_LIMIT {
+            return false;
+        }
+        let created = self.created.contains(&file.name);
+        if created {
+            // Gives up the shared copy, so that nothing has to be copied.
+            self.files.remove(&file.name);
+        }
+        let content = Rc::make_mut(&mut file.data);
+        match data {
+            Some(data) => {
+                let (start, end) = (position as usize, end as usize);
+                content.resize(content.len().max(end), 0);
+                content[start..end].copy_from_slice(data);
+                file.position = end as u64;
+            }
+            None => content.resize(end as usize, 0),
+        }
+        if created {
+            self.files
+                .insert(Rc::clone(&file.name), Rc::clone(&file.data));
+        }
+        return true;
     }
 
     pub fn has_file(&self, path: &str) -> bool {

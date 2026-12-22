@@ -41,6 +41,23 @@ pub fn record_image_write(uc: &mut Engine, address: u64, size: u64, value: u64) 
     record_import_write(tracer, address, size, value);
 }
 
+/// Reports a store the host made for the guest, which the write hooks and the
+/// emulator's dirty pages miss. A wide one can hold several import pointers.
+pub fn record_host_write(uc: &mut Engine, address: u64, data: &[u8]) {
+    let tracer = uc.data_mut();
+    if !tracer.in_module(address) {
+        return;
+    }
+    mark_written(tracer, address, data.len() as u64);
+    let width = tracer.arch.ptr_len();
+    for (index, chunk) in data.chunks_exact(width).enumerate() {
+        let mut value = [0u8; 8];
+        value[..width].copy_from_slice(chunk);
+        let slot = address + (index * width) as u64;
+        on_write(uc, slot, width, i64::from_le_bytes(value));
+    }
+}
+
 fn record_import_write(tracer: &mut Tracer, address: u64, size: u64, value: u64) {
     if size != tracer.arch.ptr {
         return;

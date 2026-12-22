@@ -2,6 +2,7 @@
 name = "vmp-unpack"
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.89"
 license-file = "LICENSE.md"
 
 [lib]
@@ -14,10 +15,14 @@ path = "source/main.rs"
 
 [dependencies]
 iced-x86 = { version = "1.21", default-features = false, features = ["std", "decoder", "instr_info", "intel"] }
+memchr = "2"
 object = { version = "0.40.0", default-features = false, features = ["std", "read_core", "pe"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 x86rc-emu = { git = "https://github.com/x86rc/x86rc-emu" }
+
+[dev-dependencies]
+iced-x86 = { version = "1.21", default-features = false, features = ["encoder"] }
 
 [profile.release]
 opt-level = 3

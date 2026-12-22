@@ -6,7 +6,6 @@ use crate::api::{writable_range, write_region, ApiResult, Arguments, Call, Reply
 use crate::error::Result;
 use crate::guest::read_u64_if_set;
 use crate::report::{to_object, Object};
-use crate::tracer::bit32::state;
 use crate::tracer::Engine;
 use crate::windows::constants::{
     MEM_TOP_DOWN, STATUS_ACCESS_VIOLATION, STATUS_CONFLICTING_ADDRESSES, STATUS_INVALID_HANDLE,
@@ -144,32 +143,30 @@ fn map_pagefile(
     if uc.data().process.files.view_total_size() + size > VIEW_LIMIT {
         return Ok(Some(STATUS_NO_MEMORY));
     }
-    let limit = VirtualMemory::address_limit(call.arch, zero_bits);
+    let arch = uc.data().arch;
+    let limit = VirtualMemory::address_limit(arch, zero_bits);
     if address == 0 {
-        address = VirtualMemory::free_address(
-            uc,
-            call.arch,
-            size,
-            limit,
-            flags & u64::from(MEM_TOP_DOWN) != 0,
-        )?;
+        let top_down = flags & u64::from(MEM_TOP_DOWN) != 0;
+        address = with_memory(uc, |memory, uc| {
+            memory.place(uc, arch, size, limit, top_down)
+        })?;
     }
     let overlaps = VirtualMemory::overlaps_mapping(uc, address, size);
     if address < REGION_ALIGNMENT || address + size > limit || overlaps {
         return Ok(Some(STATUS_CONFLICTING_ADDRESSES));
     }
-    uc.mem_map_shared(address, size, permissions, backing, offset)?;
+    let access = VirtualMemory::effective(permissions);
+    uc.mem_map_shared(address, size, access, backing, offset)?;
     if record_attributes & 0x40_0000 != 0 {
         protection |= 0x200;
     }
     if record_attributes & 0x4000_0000 != 0 {
         protection |= 0x400;
     }
-    with_memory(uc, true, |memory, _| {
-        memory.add_view(address, size, protection as u32, record_protection)
-    });
     let tracer = uc.data_mut();
-    state(tracer).pagefile_views.insert(address, backing);
+    tracer
+        .memory_mut()
+        .add_view(address, size, protection as u32, record_protection);
     tracer.process.files.add_view(View {
         base: address,
         size,
@@ -199,8 +196,53 @@ pub fn nt_unmap_view_of_section(uc: &mut Engine, call: &Call, args: Arguments) -
     uc.mem_unmap(base, size)?;
     let tracer = uc.data_mut();
     tracer.process.files.remove_view(base);
-    let state = state(tracer);
-    state.section_memory.remove_view(base);
-    state.pagefile_views.remove(&base);
+    tracer.memory_mut().remove_view(base);
     return Reply::status(0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::arch::BIT32;
+    use crate::guest::{read_u32, read_u64};
+    use crate::testing::{call, place};
+    use crate::tracer::testing::{call_native, process};
+
+    fn pagefile_section(uc: &mut Engine, size: u64) -> u64 {
+        let output = place(uc, &[0; 4]);
+        let maximum = place(uc, &size.to_le_bytes());
+        let arguments = [output, 0xF001F, 0, maximum, 0x40, 0x0800_0000, 0];
+        assert_eq!(call(uc, "ntcreatesection", &arguments), Some(0));
+        return read_u32(uc, output).unwrap();
+    }
+
+    #[test]
+    fn a_64_bit_caller_gets_a_view_the_process_can_address() {
+        for flags in [0, u64::from(MEM_TOP_DOWN)] {
+            let mut uc = process(&BIT32, &[]);
+            let section = pagefile_section(&mut uc, 0x5000);
+            let (base, size) = (place(&mut uc, &[0; 8]), place(&mut uc, &[0; 8]));
+            let arguments = [section, u64::MAX, base, 0, 0, 0, size, 1, flags, 4];
+            let status = call_native(&mut uc, "ntmapviewofsection", &arguments);
+            assert_eq!(status, Some(0));
+            let address = read_u64(&uc, base).unwrap();
+            let end = address + read_u64(&uc, size).unwrap();
+            assert!(address != 0 && end <= BIT32.user_top, "0x{:x}", address);
+        }
+    }
+
+    #[test]
+    fn a_view_is_found_like_an_allocation() {
+        let mut uc = process(&BIT32, &[]);
+        let section = pagefile_section(&mut uc, 0x5000);
+        let (base, size) = (place(&mut uc, &[0; 4]), place(&mut uc, &[0; 4]));
+        let arguments = [section, BIT32.mask, base, 0, 0, 0, size, 1, 0, 0x40];
+        assert_eq!(call(&mut uc, "ntmapviewofsection", &arguments), Some(0));
+        let view = read_u32(&uc, base).unwrap();
+        let found = |uc: &Engine| uc.data().allocation_at(view + 0x1234);
+        assert_eq!(found(&uc), Some((view, 0x5000)));
+        let unmap = [BIT32.mask, view];
+        assert_eq!(call(&mut uc, "ntunmapviewofsection", &unmap), Some(0));
+        assert_eq!(found(&uc), None);
+    }
 }

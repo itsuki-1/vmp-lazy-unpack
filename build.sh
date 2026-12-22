@@ -2,7 +2,7 @@
 set -eu
 
 cd "$(dirname "$0")"
-cargo build --release
+cargo build --release --target-dir artifacts
 mkdir -p build
 cp artifacts/release/vmp-unpack build/vmp-unpack
 echo build/vmp-unpack

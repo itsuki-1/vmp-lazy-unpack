@@ -1,6 +1,13 @@
 pub mod bit32;
 pub mod common;
+pub mod dialog;
 pub mod file;
+pub mod process;
+pub mod resource;
+pub mod settings;
+pub mod startup;
+pub mod stream;
+pub mod text;
 
 use std::ops::Deref;
 
@@ -8,19 +15,25 @@ use x86rc_emu::{Error, Permission, Register};
 
 use crate::arch::Arch;
 use crate::error::Result;
-use crate::guest::{read_ptr, read_unicode_string, write_ptr_if_set, write_u32_if_set};
+use crate::guest::{
+    read_ptr, read_u32, read_unicode_string, write_ptr_if_set, write_u32, write_u32_if_set,
+};
 use crate::report::Object;
-use crate::tracer::{Engine, Platform};
+use crate::tracer::{loader, Engine, Platform};
 use crate::windows::constants::{
     STATUS_ACCESS_VIOLATION, STATUS_INFO_LENGTH_MISMATCH, STATUS_INVALID_HANDLE,
     STATUS_OBJECT_TYPE_MISMATCH,
 };
 use crate::windows::files::Handle;
 
+/// Place of the last error in the thread block, counted in pointers.
+const TEB_LAST_ERROR: u64 = 13;
+
 pub enum ApiResult {
     Return(u64),
     Unsupported,
     HardError,
+    Exit,
 }
 
 impl ApiResult {
@@ -145,7 +158,20 @@ pub fn emulate_import(
             }
         }
     }
-    return (entry.function)(uc, &call, Arguments(arguments));
+    // The last error lives in the thread block, where programs can read and
+    // change it without a call. That block is the one of the process, whatever
+    // mode the call came from.
+    let arch = uc.data().arch;
+    let last_error = arch.teb_base + TEB_LAST_ERROR * arch.ptr;
+    if let Ok(error) = read_u32(uc, last_error) {
+        uc.data_mut().process.last_error = error;
+    }
+    let reply = (entry.function)(uc, &call, Arguments(arguments));
+    let error = uc.data().process.last_error;
+    // Not every process of a test has a thread block.
+    let _ = write_u32(uc, last_error, error);
+    loader::forget_released(uc);
+    return reply;
 }
 
 impl Call {
@@ -176,9 +202,6 @@ impl Call {
         };
         if handle == current {
             return None;
-        }
-        if target == Target::Thread && self.arch.bits == 64 {
-            return Some(STATUS_INVALID_HANDLE);
         }
         if handle == other {
             return Some(STATUS_OBJECT_TYPE_MISMATCH);

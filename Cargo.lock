@@ -171,6 +171,7 @@ name = "vmp-unpack"
 version = "0.1.0"
 dependencies = [
  "iced-x86",
+ "memchr",
  "object",
  "serde",
  "serde_json",
